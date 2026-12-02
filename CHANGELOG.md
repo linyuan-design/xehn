@@ -5,6 +5,13 @@
 
 ---
 
+## 0.2.60
+
+- **彻底修复 Android 12 及以下（API < 33）「绕过大陆」模式建 TUN 失败（Binder 1 MB 上限 `TransactionTooLargeException`）**：
+  - 实测华为 HarmonyOS 4.2（Android 12 / API 31）下，`cn-cidrs.txt`（~8000 条）取完整补集后产生 `14,643` 条路由，`VpnService.Builder.establish()` 序列化 Binder Parcel 达 `1.23 MB`，超过 Android Binder `1 MB` 硬上限导致所有建链全部失败；
+  - 新增 `RouteCompactor`：对大陆网段合并重叠/相邻区间后按 IP 覆盖量优先保留大块并二分收敛，将 `API < 33` 补集路由稳定控制在 `<= 4,000` 条（Parcel 约 `336 KB`），同时为 `API >= 33` 的 `excludeRoute` 增加 `<= 6,000` 条保护，保留 95%+ 大陆 IP 直连且绝不误放任何海外 IP；
+  - 在 `establishOpenVpnTun` 与 `establishTun` 增加 `TransactionTooLargeException` 检测与自动降级为全局路由（`0.0.0.0/0`）即时重试兜底。
+
 ## 0.2.59
 
 - **同步桌面版低会话僵尸节点降权与 MASQUE 握手窗口适配**：

@@ -44,7 +44,7 @@ import (
 // Keep the doc comments of *bound* symbols ASCII: gomobile copies them into the
 // generated Java, and javac on a Chinese Windows defaults to GBK, which turns
 // any non-ASCII byte into "unmappable character" and fails the whole bind.
-const Version = "0.2.59"
+const Version = "0.2.60"
 
 // ErrNotWired is returned by the default backend: the UI and the state machine
 // are in place, the warpscout engine has not been moved in yet.

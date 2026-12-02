@@ -13,6 +13,7 @@ import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.TransactionTooLargeException
 import androidx.core.app.NotificationCompat
 import java.io.File
 import java.net.HttpURLConnection
@@ -1058,12 +1059,15 @@ class WarpVpnService : VpnService() {
             }
         }
         var last: Throwable? = null
-        for ((i, v) in variants.withIndex()) {
+        var forceGlobalRoutes = false
+        var i = 0
+        while (i < variants.size) {
+            val v = variants[i]
             tunEstablishCount++
             EngineBridge.note(
                 "[vpn] 第 $tunEstablishCount 次 establish（${i + 1}/${variants.size} " +
                     "${v.label}：tun=${v.addr}/32，节点下发=$address/$prefixLen, " +
-                    "MTU=$tunMtu, 分流=${s.rulePolicy}）…"
+                    "MTU=$tunMtu, 分流=${if (forceGlobalRoutes) "global(兜底)" else s.rulePolicy}）…"
             )
             try {
                 val b = Builder()
@@ -1076,7 +1080,9 @@ class WarpVpnService : VpnService() {
                 vpnStep("addAddress(${v.addr}/32)") { b.addAddress(v.addr, 32) }
 
                 // 路由策略复用同一套三档（全局/绕过大陆/黑名单）。
-                vpnStep("路由策略(${s.rulePolicy})") { applyRoutePolicy(b, s) }
+                vpnStep("路由策略(${s.rulePolicy})") {
+                    applyRoutePolicy(b, s, forceGlobal = forceGlobalRoutes)
+                }
 
                 // 防泄漏：v6 不抓就是一条绕过隧道直连的路。这一组没带 v6 时，
                 // 只是这一轮不抓（v6 地址被系统记着），IPv4 的 DNS 仍然强制走隧道。
@@ -1094,6 +1100,7 @@ class WarpVpnService : VpnService() {
                 val pfd = b.establish()
                 if (pfd == null) {
                     last = IllegalStateException("establish 返回 null（VPN 授权可能已被撤销）")
+                    i++
                     continue
                 }
                 tunPfd = pfd
@@ -1116,10 +1123,18 @@ class WarpVpnService : VpnService() {
             } catch (t: Throwable) {
                 last = t
                 val cause = t.cause?.message
+                if (isTransactionTooLarge(t) && !forceGlobalRoutes) {
+                    EngineBridge.note(
+                        "[vpn] establish 触发 Binder 1MB 上限（${t.message}），本轮降级为全局路由（0.0.0.0/0）重试"
+                    )
+                    forceGlobalRoutes = true
+                    continue
+                }
                 EngineBridge.note(
                     "[vpn] establish 失败（${t.javaClass.simpleName}: ${t.message}" +
                         (if (cause.isNullOrBlank()) "" else " / $cause") + "）"
                 )
+                i++
             }
         }
         EngineBridge.note(
@@ -1226,7 +1241,10 @@ class WarpVpnService : VpnService() {
             }
         }
         var last: Throwable? = null
-        for ((i, v) in variants.withIndex()) {
+        var forceGlobalRoutes = false
+        var i = 0
+        while (i < variants.size) {
+            val v = variants[i]
             if (i == variants.size - 1) {
                 // 最后一组先等 400ms：系统回收旧 tun 是异步的，紧接着 establish
                 // 就是日志里那串「连续 Cannot set address」的成因。
@@ -1241,7 +1259,9 @@ class WarpVpnService : VpnService() {
 
                 // 路由策略：VpnService 只有一种表达方式 —— **加了路由的网段才进 tun**，
                 // 没加的直接走物理网卡。三种规则模式就是三份路由集合。
-                vpnStep("路由策略(${s.rulePolicy})") { applyRoutePolicy(b, s) }
+                vpnStep("路由策略(${s.rulePolicy})") {
+                    applyRoutePolicy(b, s, forceGlobal = forceGlobalRoutes)
+                }
 
                 if (v.withV6) {
                     // 不给 ::/0 配地址就路由 v6 会把 v6 流量丢进黑洞。
@@ -1262,6 +1282,7 @@ class WarpVpnService : VpnService() {
                 val pfd = b.establish()
                 if (pfd == null) {
                     EngineBridge.note("[vpn] establish 返回 null（VPN 授权可能已被撤销）")
+                    i++
                     continue
                 }
                 tunPfd = pfd
@@ -1273,11 +1294,19 @@ class WarpVpnService : VpnService() {
                 return pfd.fd
             } catch (t: Throwable) {
                 last = t
+                if (isTransactionTooLarge(t) && !forceGlobalRoutes) {
+                    EngineBridge.note(
+                        "[vpn] establish 触发 Binder 1MB 上限（${t.message}），本轮降级为全局路由（0.0.0.0/0）重试"
+                    )
+                    forceGlobalRoutes = true
+                    continue
+                }
                 EngineBridge.note(
                     "[vpn] establish 失败（${i + 1}/${variants.size} ${v.label}）：" +
                         "${t.javaClass.simpleName}: ${t.message}" +
                         if (i + 1 < variants.size) "，换下一组再试" else ""
                 )
+                i++
             }
         }
         EngineBridge.note("[vpn] establish 异常: ${last?.message}")
@@ -1294,7 +1323,12 @@ class WarpVpnService : VpnService() {
      * 大陆网段是运行时拉取的（engine/cnroutes.go），拉取发生在**连上之后**，
      * 所以这里可能还没数据 —— 那就按全局处理并写一行日志，不装作生效了。
      */
-    private fun applyRoutePolicy(b: Builder, s: AppSettings) {
+    private fun applyRoutePolicy(b: Builder, s: AppSettings, forceGlobal: Boolean = false) {
+        if (forceGlobal) {
+            b.addRoute("0.0.0.0", 0)
+            EngineBridge.note("[vpn] 路由已降级为全局（0.0.0.0/0），规避 Binder 路由上限")
+            return
+        }
         when (s.rulePolicy) {
             "bypass-cn" -> {
                 val cn = loadCNRoutes()
@@ -1307,22 +1341,39 @@ class WarpVpnService : VpnService() {
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     b.addRoute("0.0.0.0", 0)
+                    val capped = RouteCompactor.capExcludedV4(cn)
                     var excluded = 0
-                    for ((net, len) in cn) {
+                    for ((net, len) in capped.routes) {
                         runCatching {
                             b.excludeRoute(
                                 IpPrefix(InetAddress.getByAddress(intToBytes(net)), len)
                             )
                         }.onSuccess { excluded++ }
                     }
-                    EngineBridge.note("[vpn] 分流=绕过大陆：全局 + 排除 $excluded 个大陆网段")
+                    if (capped.trimmed) {
+                        val pct = String.format(java.util.Locale.US, "%.1f", capped.coveredIpRatio * 100.0)
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆：全局 + 排除 $excluded 条大陆网段（保留 ${capped.keptRanges}/${capped.totalRanges} 个大段，覆盖 $pct% 大陆 IP，防止超 Binder 上限）"
+                        )
+                    } else {
+                        EngineBridge.note("[vpn] 分流=绕过大陆：全局 + 排除 $excluded 个大陆网段")
+                    }
                 } else {
-                    // API 24–32 没有 excludeRoute，只能加「CN 之外」的补集前缀。
-                    val gaps = complementV4(cn)
-                    for ((net, len) in gaps) b.addRoute(intToIp(net), len)
-                    EngineBridge.note(
-                        "[vpn] 分流=绕过大陆：${gaps.size} 条补集路由（API<33 无 excludeRoute）"
-                    )
+                    // API 24–32 没有 excludeRoute，只能加「CN 之外」的补集前缀；
+                    // 完整补集可达 1.4 万+条（Parcel > 1.2 MB）触发 TransactionTooLargeException，
+                    // 这里按 IP 覆盖量优先保留最大 CN 块并将补集收敛到安全上限内。
+                    val res = RouteCompactor.complementV4Capped(cn)
+                    for ((net, len) in res.routes) b.addRoute(intToIp(net), len)
+                    if (res.trimmed) {
+                        val pct = String.format(java.util.Locale.US, "%.1f", res.coveredIpRatio * 100.0)
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆：${res.routes.size} 条补集路由（API<33 收敛防超 Binder 1MB：保留 ${res.keptExcludedRanges}/${res.totalExcludedRanges} 个大段，覆盖 $pct% 大陆 IP）"
+                        )
+                    } else {
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆：${res.routes.size} 条补集路由（API<33 无 excludeRoute）"
+                        )
+                    }
                 }
             }
             "blacklist" -> {
@@ -1344,23 +1395,44 @@ class WarpVpnService : VpnService() {
                     b.addRoute("0.0.0.0", 0)
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     b.addRoute("0.0.0.0", 0)
+                    val capped = RouteCompactor.capExcludedV4(direct)
                     var excluded = 0
-                    for ((net, len) in direct) {
+                    for ((net, len) in capped.routes) {
                         runCatching {
                             b.excludeRoute(IpPrefix(InetAddress.getByAddress(intToBytes(net)), len))
                         }.onSuccess { excluded++ }
                     }
                     EngineBridge.note("[vpn] 分流=全局：排除 $excluded 条 direct 网段")
                 } else {
-                    // API 24–32 没有 excludeRoute：改成「0/0 减去 direct」的补集。
-                    val gaps = complementV4(direct)
-                    for ((net, len) in gaps) b.addRoute(intToIp(net), len)
+                    // API 24–32 没有 excludeRoute：改成「0/0 减去 direct」的补集（同样带安全上限）。
+                    val res = RouteCompactor.complementV4Capped(direct)
+                    for ((net, len) in res.routes) b.addRoute(intToIp(net), len)
                     EngineBridge.note(
-                        "[vpn] 分流=全局：挖掉 ${direct.size} 条 direct 网段，${gaps.size} 条补集路由"
+                        "[vpn] 分流=全局：挖掉 ${direct.size} 条 direct 网段，${res.routes.size} 条补集路由"
                     )
                 }
             }
         }
+    }
+
+    /** 沿异常链检测 Binder 1MB 事务溢出（系统常包装在 IllegalStateException 里抛出）。 */
+    private fun isTransactionTooLarge(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is TransactionTooLargeException) return true
+            val msg = cur.message
+            if (msg != null && (
+                    msg.contains("TransactionTooLargeException", ignoreCase = true) ||
+                        msg.contains("data parcel size", ignoreCase = true)
+                    )
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 
     /** 读引擎落盘的大陆路由表（filesDir/engine/cn-cidrs.txt），返回 (网络号, 前缀长)。 */
@@ -1424,57 +1496,9 @@ class WarpVpnService : VpnService() {
     private fun intToIp(v: Int): String =
         "${(v ushr 24) and 0xFF}.${(v ushr 16) and 0xFF}.${(v ushr 8) and 0xFF}.${v and 0xFF}"
 
-    /** CN 段之外的部分，拆成最少的 CIDR 前缀（API &lt; 33 没有 excludeRoute 时用）。 */
-    private fun complementV4(cn: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
-        val ranges = cn.map { (net, len) ->
-            val start = net.toLong() and 0xFFFFFFFFL
-            val size = if (len == 0) 0x100000000L else 1L shl (32 - len)
-            start to (start + size - 1)
-        }.sortedBy { it.first }
-
-        // 先合并重叠/相邻区间：数据源里常有互相包含的段。
-        val merged = mutableListOf<Pair<Long, Long>>()
-        for (r in ranges) {
-            val last = merged.lastOrNull()
-            if (last != null && r.first <= last.second + 1) {
-                if (r.second > last.second) merged[merged.size - 1] = last.first to r.second
-            } else {
-                merged.add(r)
-            }
-        }
-
-        val out = mutableListOf<Pair<Int, Int>>()
-        var cursor = 0L
-        val end = 0xFFFFFFFFL
-        for (r in merged) {
-            if (r.first > cursor) out.addAll(rangeToCidrs(cursor, r.first - 1))
-            if (r.second + 1 > cursor) cursor = r.second + 1
-            if (cursor > end) return out
-        }
-        if (cursor <= end) out.addAll(rangeToCidrs(cursor, end))
-        return out
-    }
-
-    /** 把闭区间拆成 CIDR：每次取「起点对齐且不越过终点」的最大块。 */
-    private fun rangeToCidrs(startIn: Long, endIn: Long): List<Pair<Int, Int>> {
-        val out = mutableListOf<Pair<Int, Int>>()
-        var start = startIn
-        while (start <= endIn) {
-            var alignBits = 0
-            while (alignBits < 32 && (start and (1L shl alignBits)) == 0L) alignBits++
-            var size = 1L shl alignBits
-            while (size > endIn - start + 1) size = size shr 1
-            var prefix = 32
-            var sz = size
-            while (sz > 1) {
-                sz = sz shr 1
-                prefix--
-            }
-            out.add(start.toInt() to prefix)
-            start += size
-        }
-        return out
-    }
+    /** CN 段之外的部分，拆成最少的 CIDR 前缀（由 [RouteCompactor] 统一实现与限幅）。 */
+    private fun complementV4(cn: List<Pair<Int, Int>>): List<Pair<Int, Int>> =
+        RouteCompactor.complementV4Capped(cn).routes
 
     /**
      * DNS 防泄漏：决定这次下发哪些解析器，并把它们钉进隧道。
