@@ -111,3 +111,37 @@ func TestVPNGateDemotesLowSessionZombiesAndWidensMasqueHandshake(t *testing.T) {
 		t.Fatalf("masque-h2 default handshake window = %s, want 22s", got)
 	}
 }
+
+func TestMarkSubExitStoppedDoesNotBreakNormalConnect(t *testing.T) {
+	e := &Engine{sess: newSession()}
+
+	// Simulate OpenVPN / Psiphon normal connect in StateConnecting when closeTun()
+	// accidentally calls MarkSubExitStopped() before establishing the new tun.
+	if err := e.sess.transition(StateConnecting, nil); err != nil {
+		t.Fatalf("transition to connecting failed: %v", err)
+	}
+	e.MarkSubExitStopped()
+	if got := e.sess.snapshot().State; got != StateConnecting {
+		t.Fatalf("MarkSubExitStopped during non-subExit connect broke state: got %s, want %s", got, StateConnecting)
+	}
+	if err := e.sess.transition(StateConnected, nil); err != nil {
+		t.Fatalf("transition connecting -> connected should succeed, got: %v", err)
+	}
+
+	// Now verify a genuine subExit session DOES reset to StateIdle on MarkSubExitStopped.
+	e2 := &Engine{sess: newSession()}
+	e2.MarkSubExitConnecting()
+	if got := e2.sess.snapshot().State; got != StateConnecting {
+		t.Fatalf("subExit connecting state = %s, want %s", got, StateConnecting)
+	}
+	e2.MarkSubExitConnected("JP")
+	if got := e2.sess.snapshot().State; got != StateConnected {
+		t.Fatalf("subExit connected state = %s, want %s", got, StateConnected)
+	}
+	// Polling byte counters must not clear subExitActive.
+	_, _ = e2.dataCounters()
+	e2.MarkSubExitStopped()
+	if got := e2.sess.snapshot().State; got != StateIdle {
+		t.Fatalf("subExit stopped state = %s, want %s", got, StateIdle)
+	}
+}

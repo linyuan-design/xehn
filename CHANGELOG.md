@@ -5,6 +5,12 @@
 
 ---
 
+## 0.2.61
+
+- **彻底修复 OpenVPN / Psiphon 已连通但首页按钮下方仍显示「未连接」的状态机竞态 Bug**：
+  - 根因：`establishOpenVpnTun()` / `establishTun()` 建新 TUN 前会调用 `closeTun()` 回收旧 fd，而旧版 `closeTun()` 无条件调用了 `e.markSubExitStopped()`，直接把正在 `StateConnecting` 的 OpenVPN/Psiphon 会话强行置回 `idle`，导致随后真正连通时引擎报错 `session: 状态 idle 不能转到 connected`，出现“系统 VPN 已挂、底层已通、首页却显示未连接 00:00:00”的假断开；
+  - 双重修复：`WarpVpnService.closeTun(resetSubExitState = false)` 默认仅关闭旧 fd，仅在 `shutdown()`、`teardownAfterFailure()` 与订阅出口异常收尾时传 `true`；同时 Go 引擎 `Engine.MarkSubExitStopped()` 仅在 `subExitActive == true` 时回收状态机，绝不误伤普通/OpenVPN/Psiphon 连接会话。
+
 ## 0.2.60
 
 - **彻底修复 Android 12 及以下（API < 33）「绕过大陆」模式建 TUN 失败（Binder 1 MB 上限 `TransactionTooLargeException`）**：

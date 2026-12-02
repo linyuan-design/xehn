@@ -245,14 +245,25 @@ class WarpVpnService : VpnService() {
      */
     private var tunPfd: ParcelFileDescriptor? = null
 
-    /** 关闭系统 tun（幂等）。只有这里关 —— 引擎侧一律不关。 */
-    private fun closeTun() {
-        // 订阅出口：内核握着 tun fd，必须先停内核再关 fd
-        // （sing-tun 对着已关闭的 fd 读写会刷一串 "use of closed file"）。
-        EngineBridge.peek()?.let { e ->
-            runCatching { e.stopSubExit() }
-            // 会话状态也要收回去，否则断开后首页还显示「已连接」。
-            runCatching { e.markSubExitStopped() }
+    /**
+     * 关闭系统 tun（幂等）。只有这里关 —— 引擎侧一律不关。
+     *
+     * @param resetSubExitState 仅在真正断开或订阅出口失败收尾时为 true；
+     *   在 `establishOpenVpnTun` / `establishTun` 建新 tun 前回收旧 fd 时必须为 false，
+     *   避免把正在 `connecting` 的普通/OpenVPN/Psiphon 会话状态机误置为 `idle`。
+     */
+    private fun closeTun(resetSubExitState: Boolean = false) {
+        if (resetSubExitState || tunPfd != null) {
+            // 订阅出口：内核握着 tun fd 时必须先停内核再关 fd
+            // （sing-tun 对着已关闭的 fd 读写会刷一串 "use of closed file"）。
+            EngineBridge.peek()?.let { e ->
+                runCatching { e.stopSubExit() }
+                // 会话状态只在真正断开或订阅出口收尾时收回去，
+                // 避免在 establishOpenVpnTun/establishTun 建新 tun 时误重置普通会话。
+                if (resetSubExitState) {
+                    runCatching { e.markSubExitStopped() }
+                }
+            }
         }
         val p = tunPfd ?: return
         tunPfd = null
@@ -498,9 +509,7 @@ class WarpVpnService : VpnService() {
                     }
                     EngineBridge.note("[subout] $r")
                     if (!r.startsWith("订阅出口已启动")) {
-                        runCatching { e.stopSubExit() }
-                        runCatching { e.markSubExitStopped() }
-                        closeTun()
+                        closeTun(resetSubExitState = true)
                         e.setVPNState(false)
                         EngineBridge.refresh(e)
                         stopForegroundCompat()
@@ -514,8 +523,7 @@ class WarpVpnService : VpnService() {
                     EngineBridge.refresh(e)
                 } catch (t: Throwable) {
                     EngineBridge.note("[subout] 订阅出口异常：${t.javaClass.simpleName}: ${t.message}")
-                    runCatching { e.stopSubExit() }
-                    closeTun()
+                    closeTun(resetSubExitState = true)
                     e.setVPNState(false)
                     EngineBridge.refresh(e)
                 }
@@ -1744,7 +1752,7 @@ class WarpVpnService : VpnService() {
             runCatching { engine.setVPNState(false) }
             EngineBridge.refresh(engine)
         }
-        closeTun()
+        closeTun(resetSubExitState = true)
         updateNotification()
         stopForegroundCompat()
         stopSelf()
@@ -1767,7 +1775,7 @@ class WarpVpnService : VpnService() {
             EngineBridge.refresh(engine)
         }
         // 引擎只借用 tun fd，关它是本类的责任：不关的话系统 VPN 会一直挂着。
-        closeTun()
+        closeTun(resetSubExitState = true)
         stopForegroundCompat()
         stopSelf()
     }

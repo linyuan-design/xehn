@@ -44,7 +44,7 @@ import (
 // Keep the doc comments of *bound* symbols ASCII: gomobile copies them into the
 // generated Java, and javac on a Chinese Windows defaults to GBK, which turns
 // any non-ASCII byte into "unmappable character" and fails the whole bind.
-const Version = "0.2.60"
+const Version = "0.2.61"
 
 // ErrNotWired is returned by the default backend: the UI and the state machine
 // are in place, the warpscout engine has not been moved in yet.
@@ -133,12 +133,13 @@ type Engine struct {
 	workDir string
 	sess    *session
 
-	mu          sync.Mutex
-	backend     tunnelBackend
-	cancel      context.CancelFunc
-	tunFD       int
-	statsStop   chan struct{}
-	tunProvider TunProvider
+	mu            sync.Mutex
+	backend       tunnelBackend
+	cancel        context.CancelFunc
+	tunFD         int
+	statsStop     chan struct{}
+	tunProvider   TunProvider
+	subExitActive bool
 	// 地区测速的逐条回调（可空）。见 RegionProbeSink。
 	regionSink RegionProbeSink
 }
@@ -540,6 +541,9 @@ func (e *Engine) StopSubExit() {
 // 订阅出口要建 WARP 上游 + 拉订阅（十几秒），这段时间首页必须显示「连接中」——
 // 否则点完按钮一直停在「未连接」，用户以为按钮没反应。
 func (e *Engine) MarkSubExitConnecting() {
+	e.mu.Lock()
+	e.subExitActive = true
+	e.mu.Unlock()
 	switch e.sess.snapshot().State {
 	case StateIdle, StateError:
 		_ = e.sess.transition(StateConnecting, nil)
@@ -551,6 +555,9 @@ func (e *Engine) MarkSubExitConnecting() {
 // 订阅出口不经过 Connect（数据面由 mihomo 接管），如果不显式转状态，首页会一直
 // 停在「未连接」—— 用户看到的就是「点了按钮没反应，只有日志在动」。
 func (e *Engine) MarkSubExitConnected(country string) {
+	e.mu.Lock()
+	e.subExitActive = true
+	e.mu.Unlock()
 	switch e.sess.snapshot().State {
 	case StateIdle, StateError:
 		_ = e.sess.transition(StateConnecting, nil)
@@ -560,7 +567,19 @@ func (e *Engine) MarkSubExitConnected(country string) {
 }
 
 // MarkSubExitStopped 把会话状态收回 idle（关闭订阅出口 / 启动失败时调用）。
+//
+// 仅在当前确实是订阅出口会话时才收回状态机：OpenVPN / Psiphon 建新 tun 时
+// 也会回调 closeTun() 回收旧 fd，若无条件把 StateConnecting 转成 idle，就会在
+// 真正连通后触发「session: 状态 idle 不能转到 connected」，导致底层已连上而界面
+// 显示「未连接」。
 func (e *Engine) MarkSubExitStopped() {
+	e.mu.Lock()
+	wasSub := e.subExitActive
+	e.subExitActive = false
+	e.mu.Unlock()
+	if !wasSub {
+		return
+	}
 	switch e.sess.snapshot().State {
 	case StateConnected, StateConnecting, StateError:
 		_ = e.sess.transition(StateStopping, nil)
@@ -1052,6 +1071,7 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 
 	e.mu.Lock()
 	backend := e.backend
+	e.subExitActive = false
 	e.mu.Unlock()
 
 	if backend == nil {
@@ -1140,6 +1160,7 @@ func (e *Engine) Disconnect() error {
 	backend := e.backend
 	cancel := e.cancel
 	e.cancel = nil
+	e.subExitActive = false
 	e.mu.Unlock()
 
 	if err := e.sess.transition(StateStopping, func(s *Snapshot) { s.Message = "断开中…" }); err != nil {
