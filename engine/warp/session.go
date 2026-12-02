@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	urlpkg "net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -115,7 +116,8 @@ type Options struct {
 // 桌面版的历史 bug 就是拿「基础协议端点的国家」当出口国家，结果 Psiphon 出口
 // 在澳洲却显示成别的国家。
 type Session struct {
-	tn tunnel
+	stateMu sync.RWMutex
+	tn      tunnel
 	// ln 是「内部」监听：目前只有 Psiphon 的上游用它（tunnel-core 必须有一个
 	// 本地 SOCKS 才能挂上去）。它对用户没有意义，地址也不会暴露给界面。
 	ln net.Listener
@@ -518,17 +520,19 @@ func (s *Session) startSocks(ctx context.Context, listen string, report func(str
 func (s *Session) startSocksAt(
 	ctx context.Context, listen string, report func(string), rules *RuleSet, internal bool,
 ) bool {
-	path := s.socksPath()
+	p := s.socksPath()
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		report(fmt.Sprintf("本地 SOCKS 监听失败（%s：%v），隧道仍然可用", listen, err))
 		return false
 	}
+	s.stateMu.Lock()
 	if internal {
 		s.ln = ln
 	} else {
 		s.userLn = ln
 	}
+	s.stateMu.Unlock()
 	scope := "仅本机"
 	if host, _, herr := net.SplitHostPort(ln.Addr().String()); herr == nil && host != "" {
 		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
@@ -545,7 +549,7 @@ func (s *Session) startSocksAt(
 			if err != nil {
 				return
 			}
-			go serveSOCKS(ctx, conn, path, rules)
+			go serveSOCKS(ctx, conn, p, rules)
 		}
 	}()
 	return true
@@ -676,14 +680,17 @@ func (s *Session) socksPath() socksPath {
 // 优先级：面向用户的监听（可能是 0.0.0.0，局域网可连）→ Psiphon 自己的 SOCKS
 // （只绑 127.0.0.1）→ 内部上游监听。界面要显示的是「别人到底能不能连上」的那个。
 func (s *Session) SocksAddr() string {
-	if s.userLn != nil {
-		return s.userLn.Addr().String()
+	s.stateMu.RLock()
+	userLn, psi, ln := s.userLn, s.psiphon, s.ln
+	s.stateMu.RUnlock()
+	if userLn != nil {
+		return userLn.Addr().String()
 	}
-	if s.psiphon != nil {
-		return s.psiphon.SocksAddr()
+	if psi != nil {
+		return psi.SocksAddr()
 	}
-	if s.ln != nil {
-		return s.ln.Addr().String()
+	if ln != nil {
+		return ln.Addr().String()
 	}
 	return ""
 }
@@ -694,49 +701,64 @@ func (s *Session) SocksAddr() string {
 // 「出口地区」里的测速要用它：RegionsOnly 模式不建 tun，但 Psiphon 的 SOCKS 已经
 // 可用，经它发请求就等价于「这个地区真实落地时的速度」。
 func (s *Session) PsiphonSocks() string {
-	if s == nil || s.psiphon == nil {
+	if s == nil {
 		return ""
 	}
-	return s.psiphon.SocksAddr()
+	s.stateMu.RLock()
+	psi := s.psiphon
+	s.stateMu.RUnlock()
+	if psi == nil {
+		return ""
+	}
+	return psi.SocksAddr()
 }
 
 func (s *Session) Close() {
 	if s == nil {
 		return
 	}
-	if s.userLn != nil {
-		_ = s.userLn.Close()
-		s.userLn = nil
-	}
-	if s.ln != nil {
-		_ = s.ln.Close()
-		s.ln = nil
-	}
-	// Psiphon 必须先停：它的 packet tunnel 还握着 tun fd，晚于上游停会让它在
-	// 一个已经关掉的上游 SOCKS 上做重连/心跳。
-	if s.psiphon != nil {
-		s.psiphon.stop()
-		s.psiphon = nil
-	}
-	// OpenVPN：泵只借用 tun fd，Close 不会关它。
-	if s.ovpn != nil {
-		s.ovpn.close()
-		s.ovpn = nil
-	}
+	s.stateMu.Lock()
+	userLn := s.userLn
+	s.userLn = nil
+	ln := s.ln
+	s.ln = nil
+	psi := s.psiphon
+	s.psiphon = nil
+	ovpn := s.ovpn
+	s.ovpn = nil
 	// 系统 tun fd **不在这里关**：它归 Kotlin 的 ParcelFileDescriptor 所有，
 	// 由 WarpVpnService.closeTun() 统一关闭（见 tunfd_owner.go 的 fdsan 记录）。
 	// 引擎这边关一次、Java 那边再关一次正是闪退的根源。
 	s.tunFD = 0
-	if s.tn != nil {
-		s.tn.Close()
-		s.tn = nil
-	}
-	if s.outer != nil {
-		s.outer.tunnel.Close()
-		s.outer = nil
-	}
+	tn := s.tn
+	s.tn = nil
+	nst := s.outer
+	s.outer = nil
 	// 全局状态也要收干净：newWGTunnel 靠 outer 非 nil 判断「这是内层隧道」，
 	// 留着它会让下一次普通会话误用嵌套 bind。
 	outer = nil
 	outerAcct = nil
+	s.stateMu.Unlock()
+
+	if userLn != nil {
+		_ = userLn.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	// Psiphon 必须先停：它的 packet tunnel 还握着 tun fd，晚于上游停会让它在
+	// 一个已经关掉的上游 SOCKS 上做重连/心跳。
+	if psi != nil {
+		psi.stop()
+	}
+	// OpenVPN：泵只借用 tun fd，Close 不会关它。
+	if ovpn != nil {
+		ovpn.close()
+	}
+	if tn != nil {
+		tn.Close()
+	}
+	if nst != nil {
+		nst.tunnel.Close()
+	}
 }

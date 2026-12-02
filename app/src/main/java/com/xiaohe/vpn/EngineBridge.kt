@@ -5,12 +5,21 @@ import com.xiaohe.engine.Engine_
 import com.xiaohe.engine.LogSink
 import com.xiaohe.engine.Protector
 import com.xiaohe.engine.RegionProbeSink
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 /**
  * 进程内唯一的引擎持有者 —— 桌面版会话模型的替代品。
@@ -33,6 +42,19 @@ object EngineBridge {
      */
     private const val LOG_KEEP = 5000
 
+    private val engineLock = Any()
+    private val logLock = Any()
+    private val logRing = ArrayDeque<String>(LOG_KEEP)
+
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diskLogExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "xehn-log-disk").apply { isDaemon = true }
+    }
+    private val refreshSignals = Channel<Unit>(Channel.CONFLATED)
+    private val logUiSignals = Channel<Unit>(Channel.CONFLATED)
+    private var loopsStarted = false
+
+    @Volatile
     private var engine: Engine_? = null
 
     /** 进程级 Application Context，只给日志落盘用（不要拿它做别的事）。 */
@@ -42,60 +64,106 @@ object EngineBridge {
     private val _state = MutableStateFlow(VpnState())
     val state: StateFlow<VpnState> = _state.asStateFlow()
 
+    private fun startBridgeLoopsLocked() {
+        if (loopsStarted) return
+        loopsStarted = true
+        // Go LogSink 绝不能同步反调 e.statusJSON()（否则任何持有 Go 锁的 report() 都会自死锁）；
+        // 统一发信号到此 IO 协程异步合并刷新，同时主线程也绝不被 statusJSON 阻塞。
+        bridgeScope.launch {
+            while (true) {
+                refreshSignals.receive()
+                refresh()
+                delay(40)
+            }
+        }
+        bridgeScope.launch {
+            while (true) {
+                logUiSignals.receive()
+                val snap = synchronized(logLock) { logRing.toList() }
+                _state.update { it.copy(logs = snap) }
+                delay(50)
+            }
+        }
+    }
+
+    private fun enqueueLog(ctx: Context?, line: String) {
+        synchronized(logLock) {
+            while (logRing.size >= LOG_KEEP) logRing.removeFirst()
+            logRing.addLast(line)
+        }
+        ctx?.let { c ->
+            diskLogExecutor.execute { VpnLog.append(c, line) }
+        }
+        logUiSignals.trySend(Unit)
+    }
+
     fun engineOrCreate(context: Context): Engine_ {
         engine?.let { return it }
-        val appCtx = context.applicationContext
-        this.appCtx = appCtx
-        // 落盘日志 + 崩溃兜底必须在引擎产出第一行日志之前装好：引擎一构造就会
-        // 开始写 conn/session 日志，晚一步就丢掉开头（而开头往往才是关键）。
-        VpnLog.file(appCtx)
-        CrashGuard.install(appCtx)
-        val dir = File(context.filesDir, "engine").apply { mkdirs() }
-        val e = Engine_(dir.absolutePath)
-        // 不再内置 WARP 账号：每台设备首次连接时自己注册（引擎侧持缓存，
-        // 14 天过期或连续失败会自动重新注册）。内置账号等于把所有装了同一个
-        // APK 的设备绑在同一身份上，既容易被风控也没有隐私可言。
-        val builtIn = false
-        // 官方 Psiphon 客户端配置（assets/psiphon/client.config）。进程内跑
-        // psiphon-tunnel-core 的唯一前提：SponsorId、服务器列表 URL 与签名公钥
-        // 都在里面，缺了它会报「零个可用服务器」。DNS 一并给它，让它在系统 VPN
-        // 已经建立的情况下仍有可用的解析器。
-        readAsset(context, "psiphon/client.config")?.let { cfg ->
-            val dns = SettingsStore.load(context).dnsList().joinToString(",")
-            e.setPsiphonConfig(cfg, dns)
-        } ?: note("[ui] 缺少 assets/psiphon/client.config，Psiphon 出口将不可用")
-
-        // 地区测速的逐条回调：引擎每测完一个国家就调一次，界面可以边测边显示。
-        e.setRegionProbeSink(object : RegionProbeSink {
-            override fun onRegionProbe(
-                region: String,
-                ms: Long,
-                bps: Long,
-                ok: Boolean,
-                err: String,
-            ) {
-                regionProbeListener?.invoke(region, ms, bps, ok, err)
+        synchronized(engineLock) {
+            engine?.let { return it }
+            val appCtx = context.applicationContext
+            this.appCtx = appCtx
+            startBridgeLoopsLocked()
+            // 落盘日志 + 崩溃兜底必须在引擎产出第一行日志之前装好：引擎一构造就会
+            // 开始写 conn/session 日志，晚一步就丢掉开头（而开头往往才是关键）。
+            VpnLog.file(appCtx)
+            CrashGuard.install(appCtx)
+            val initialLogs = VpnLog.readLast(appCtx, LOG_KEEP)
+            synchronized(logLock) {
+                if (logRing.isEmpty() && initialLogs.isNotEmpty()) {
+                    logRing.addAll(initialLogs)
+                }
             }
-        })
+            val dir = File(context.filesDir, "engine").apply { mkdirs() }
+            val e = Engine_(dir.absolutePath)
+            // 不再内置 WARP 账号：每台设备首次连接时自己注册（引擎侧持缓存，
+            // 14 天过期或连续失败会自动重新注册）。内置账号等于把所有装了同一个
+            // APK 的设备绑在同一身份上，既容易被风控也没有隐私可言。
+            val builtIn = false
+            // 官方 Psiphon 客户端配置（assets/psiphon/client.config）。进程内跑
+            // psiphon-tunnel-core 的唯一前提：SponsorId、服务器列表 URL 与签名公钥
+            // 都在里面，缺了它会报「零个可用服务器」。DNS 一并给它，让它在系统 VPN
+            // 已经建立的情况下仍有可用的解析器。
+            readAsset(context, "psiphon/client.config")?.let { cfg ->
+                val dns = SettingsStore.load(context).dnsList().joinToString(",")
+                e.setPsiphonConfig(cfg, dns)
+            } ?: note("[ui] 缺少 assets/psiphon/client.config，Psiphon 出口将不可用")
 
-        e.setLogSink(object : LogSink {
-            override fun onLog(line: String) {
-                VpnLog.append(appCtx, line)
-                _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(LOG_KEEP))
-                refresh(e)
+            // 地区测速的逐条回调：引擎每测完一个国家就调一次，界面可以边测边显示。
+            e.setRegionProbeSink(object : RegionProbeSink {
+                override fun onRegionProbe(
+                    region: String,
+                    ms: Long,
+                    bps: Long,
+                    ok: Boolean,
+                    err: String,
+                ) {
+                    regionProbeListener?.invoke(region, ms, bps, ok, err)
+                }
+            })
+
+            e.setLogSink(object : LogSink {
+                override fun onLog(line: String) {
+                    enqueueLog(appCtx, line)
+                    // 仅发非阻塞刷新信号：绝不在 Go 回调栈上同步重入 e.statusJSON()！
+                    refreshSignals.trySend(Unit)
+                }
+            })
+            engine = e
+            val logSnap = synchronized(logLock) { logRing.toList() }
+            _state.update {
+                it.copy(
+                    version = e.versionString(),
+                    mtu = e.mtu().toInt(),
+                    accountBuiltIn = builtIn,
+                    // 上次运行留下的日志直接灌回界面：崩溃/被杀之后重开，能看的就是这份。
+                    // 只有用户点「清空日志」才会删文件（见 clearLogs），代码里没有任何
+                    // 自动清理路径 —— 这是明确要求。
+                    logs = logSnap,
+                )
             }
-        })
-        engine = e
-        _state.value = _state.value.copy(
-            version = e.versionString(),
-            mtu = e.mtu().toInt(),
-            accountBuiltIn = builtIn,
-            // 上次运行留下的日志直接灌回界面：崩溃/被杀之后重开，能看的就是这份。
-            // 只有用户点「清空日志」才会删文件（见 clearLogs），代码里没有任何
-            // 自动清理路径 —— 这是明确要求。
-            logs = VpnLog.readLast(appCtx, LOG_KEEP),
-        )
-        return e
+            return e
+        }
     }
 
     fun peek(): Engine_? = engine
@@ -418,10 +486,9 @@ object EngineBridge {
     }
 
 
-    /** UI 侧记录一行日志，与引擎日志同一条流（同样落盘）。 */
+    /** UI 侧记录一行日志，与引擎日志同一条流（异步落盘，不阻塞主线程）。 */
     fun note(line: String) {
-        appCtx?.let { VpnLog.append(it, line) }
-        _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(LOG_KEEP))
+        enqueueLog(appCtx, line)
     }
 
     /**
@@ -431,21 +498,32 @@ object EngineBridge {
      * 都不删 —— 闪退后重开还能看到上一条连接到底走到哪一步。
      */
     fun clearLogs() {
-        appCtx?.let { VpnLog.clear(it) }
-        _state.value = _state.value.copy(logs = emptyList())
-        appCtx?.let { VpnLog.append(it, "[ui] 日志已手动清空") }
+        val mark = "[ui] 日志已手动清空"
+        synchronized(logLock) {
+            logRing.clear()
+            logRing.addLast(mark)
+        }
+        _state.update { it.copy(logs = listOf(mark)) }
+        appCtx?.let { c ->
+            diskLogExecutor.execute {
+                VpnLog.clear(c)
+                VpnLog.append(c, mark)
+            }
+        }
+        logUiSignals.trySend(Unit)
     }
 
     /** 日志文件路径：出错时让用户直接把这个文件发出来。 */
     fun logPath(context: Context): String = VpnLog.file(context).absolutePath
 
     /** 复制一份日志给用户贴给别人排查（引擎 + UI 混在一起，正是要看的东西）。 */
-    fun logsText(): String = _state.value.logs.joinToString("\n")
+    fun logsText(): String = synchronized(logLock) { logRing.joinToString("\n") }
 
-    /** 把 Go 侧的快照读进 Compose 状态。连接过程中按秒轮询即可。 */
+    /** 把 Go 侧的快照读进 Compose 状态。应在 IO 线程调用，避免阻塞 UI 主线程。 */
     fun refresh(from: Engine_? = engine) {
         val e = from ?: return
-        _state.value = _state.value.merge(e.statusJSON())
+        val raw = runCatching { e.statusJSON() }.getOrNull() ?: return
+        _state.update { it.merge(raw) }
     }
 
     /**
@@ -482,10 +560,12 @@ object EngineBridge {
      */
     fun refreshLocalIp(context: Context) {
         val lan = LocalNetwork.ipv4(context)
-        _state.value = _state.value.copy(
-            localIp = lan,
-            localCountry = "",
-        )
+        _state.update {
+            it.copy(
+                localIp = lan,
+                localCountry = "",
+            )
+        }
     }
 }
 

@@ -207,15 +207,19 @@ func (s *Session) Counters() (tx, rx uint64) {
 	if s == nil {
 		return 0, 0
 	}
+	s.stateMu.RLock()
+	ovpn := s.ovpn
+	tn := s.tn
+	s.stateMu.RUnlock()
 	// OpenVPN 出口时 tn 是外层 netstack，它数的是加密后的包（含封装），跟用户在
 	// 界面上看到的「上下行流量」不是一回事；直接数 tun 与节点之间的 IP 包更准。
-	if s.ovpn != nil {
-		return s.ovpn.counters()
+	if ovpn != nil {
+		return ovpn.counters()
 	}
-	if s.tn == nil {
+	if tn == nil {
 		return 0, 0
 	}
-	return s.tn.counters()
+	return tn.counters()
 }
 
 // ProbeNetwork reports the address the internet sees for this phone right now.

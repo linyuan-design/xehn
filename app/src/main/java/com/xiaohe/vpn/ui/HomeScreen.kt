@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,7 @@ import com.xiaohe.vpn.flagEmoji
 import com.xiaohe.vpn.protoLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -103,14 +105,15 @@ fun HomeScreen(
     }
 
     // 运行时长和速率要连续变化，所以按秒轮询；空闲时刷一次就够。
+    // 必须放在 Dispatchers.IO：跨 JNI 进 Go 绝不能阻塞 Android UI 主线程。
     LaunchedEffect(state.isConnected, state.isBusy) {
         if (state.isConnected || state.isBusy) {
             while (true) {
-                EngineBridge.refresh()
+                withContext(Dispatchers.IO) { EngineBridge.refresh() }
                 delay(1_000)
             }
         } else {
-            EngineBridge.refresh()
+            withContext(Dispatchers.IO) { EngineBridge.refresh() }
         }
     }
 
@@ -610,35 +613,36 @@ private fun LatencyRow(state: VpnState) {
 @Composable
 private fun LogCard(logs: List<String>) {
     val ctx = LocalContext.current
+    val ioScope = rememberCoroutineScope()
 
     // 「分享」把日志写成 txt 放进 cache/logs，再用 FileProvider 交给系统分享面板。
-    //
-    // 为什么不走 SAF 的「保存到哪」（CreateDocument）：手机上点这个按钮的人几乎都是
-    // 想把日志发给别人，弹一个文件管理器选目录反而多一步；而且 SAF 给的是一次性
-    // content:// Uri，不少应用（微信/QQ）不认。这里直接 ACTION_SEND，对方收到的
-    // 就是一份真正的 .txt。
+    // 文件写入放在 Dispatchers.IO，避免 5000 行日志写盘卡顿 UI 主线程。
     val shareLogs = {
-        val text = EngineBridge.logsText()
-        if (text.isBlank()) {
-            EngineBridge.note("[ui] 没有可分享的日志")
-        } else {
-            try {
-                val dir = File(ctx.cacheDir, "logs").apply { mkdirs() }
-                // 文件名带时间戳：同一个文件被某个应用持着读取时覆盖会失败。
-                val f = File(dir, "xhwarp-log-${logStamp()}.txt").apply { writeText(text) }
-                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
-                val send = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "xhwarp 日志")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        ioScope.launch {
+            val text = withContext(Dispatchers.IO) { EngineBridge.logsText() }
+            if (text.isBlank()) {
+                EngineBridge.note("[ui] 没有可分享的日志")
+            } else {
+                try {
+                    val uri = withContext(Dispatchers.IO) {
+                        val dir = File(ctx.cacheDir, "logs").apply { mkdirs() }
+                        val f = File(dir, "xhwarp-log-${logStamp()}.txt").apply { writeText(text) }
+                        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+                    }
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "xhwarp 日志")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    ctx.startActivity(Intent.createChooser(send, "分享运行日志"))
+                    EngineBridge.note("[ui] 已准备分享日志（${text.lineSequence().count()} 行）")
+                } catch (t: Throwable) {
+                    EngineBridge.note("[ui] 日志分享失败：${t.message}")
                 }
-                ctx.startActivity(Intent.createChooser(send, "分享运行日志"))
-                EngineBridge.note("[ui] 已准备分享日志（${text.lineSequence().count()} 行）")
-            } catch (t: Throwable) {
-                EngineBridge.note("[ui] 日志分享失败：${t.message}")
             }
         }
+        Unit
     }
 
     Card(

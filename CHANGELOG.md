@@ -5,6 +5,13 @@
 
 ---
 
+## 0.2.62
+
+- **彻底根治「Xehn 频繁卡死 / ANR 无响应」死锁与主线程阻塞问题**：
+  - **死锁根因（Go 层 + JNI 重入）**：`warpBackend.freshOpenVPNIDs()` 持有 `b.mu.Lock()` 期间调用 `report(...)` 输出日志（“跳过 N 个最近失败过的节点”或“全部 N 个候选都在 10m0s 内失败过，清空失败记忆后重试”），经 `LogSink.OnLog` 同步回调 Kotlin `EngineBridge.refresh(e)` 再跨 JNI 调回 Go `Engine.StatusJSON()` → `wb.SocksAddr()` → 再次请求同一把 `b.mu.Lock()`，导致整个调用链自死锁；随后 `HomeScreen` UI 主线程每秒轮询 `statusJSON()` 全部堵死在 `b.mu` 上，引发 5 秒 ANR 甚至被系统 `iAwareF` 强杀；
+  - **Engine 锁与生命周期修复**：`freshOpenVPNIDs()` 与 `preferEndpoint()`、`SocksAddr()` 不再持有 `b.mu` 跨越日志回调/磁盘读写或 `Session` 调用；`Session.Close()` / `SocksAddr()` / `Counters()` 加轻量 `stateMu` 防并发撕裂；`Engine.startStats()` 绑定可取消 `ctx` 并传播至 `ProbeLatency` / `ProbeSystemThroughput`，避免旧会话 `stopStats()` 后仍延迟向下一轮连接写入 `[守护]` 超时与 `needRecover`；
+  - **异步解耦与全主线程净化**：`EngineBridge.onLog` 取消同步反调 `statusJSON()`（改为无阻塞合并信号异步刷新），`ArrayDeque` 环形缓冲 + 单线程落盘协程消除主线程写盘与 O(N²) 日志列表拷贝；`WarpVpnService.scope` 从 `Dispatchers.Main.immediate` 彻底迁至 `Dispatchers.IO`，所有 `disconnect()`、`establishTun()`、`teardownAfterFailure()`、`shutdown()`、`startWatchdog()` 全部离主线程串行受控执行，并对 `tunPfd` 加锁保护；`HomeScreen` / `SettingsScreen` / `LanShareScreen` 的轮询、`vpnGateNodes` 与网卡枚举均迁入 `Dispatchers.IO`。
+
 ## 0.2.61
 
 - **彻底修复 OpenVPN / Psiphon 已连通但首页按钮下方仍显示「未连接」的状态机竞态 Bug**：

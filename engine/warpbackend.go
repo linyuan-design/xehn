@@ -379,10 +379,13 @@ func (b *warpBackend) clearOpenVPNFailure(id string) {
 //
 // 全都失败过时（例如用户刚切到一个整体不可用的国家）清空记忆、原样返回：
 // 宁可再试一遍，也不要让「再点一次连接」变成永远没有候选。
+//
+// 锁边界注意：report 会经过 LogSink.OnLog 通知上层，绝不能在持有 b.mu 时调用
+// report，否则上层若重入 SocksAddr()/StatusJSON() 就会直接形成自死锁。
 func (b *warpBackend) freshOpenVPNIDs(ids []string, report func(string)) []string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if len(b.ovpnFailed) == 0 {
+		b.mu.Unlock()
 		return ids
 	}
 	now := time.Now()
@@ -395,15 +398,20 @@ func (b *warpBackend) freshOpenVPNIDs(ids []string, report func(string)) []strin
 		}
 		fresh = append(fresh, id)
 	}
+	var msg string
+	out := fresh
 	if len(fresh) == 0 {
-		report(fmt.Sprintf("全部 %d 个候选都在 %v 内失败过，清空失败记忆后重试", len(ids), openvpnFailTTL))
+		msg = fmt.Sprintf("全部 %d 个候选都在 %v 内失败过，清空失败记忆后重试", len(ids), openvpnFailTTL)
 		b.ovpnFailed = make(map[string]time.Time, 8)
-		return ids
+		out = ids
+	} else if skipped > 0 {
+		msg = fmt.Sprintf("跳过 %d 个最近失败过的节点（%v 内不重试）", skipped, openvpnFailTTL)
 	}
-	if skipped > 0 {
-		report(fmt.Sprintf("跳过 %d 个最近失败过的节点（%v 内不重试）", skipped, openvpnFailTTL))
+	b.mu.Unlock()
+	if report != nil && msg != "" {
+		report(msg)
 	}
-	return fresh
+	return out
 }
 
 // OpenVPNProbe 是一次「真握手 + 真下载」的结果。
@@ -560,11 +568,20 @@ func (b *warpBackend) lastGoodPath() string {
 // preferEndpoint 取出某协议上次成功的端点（没有则为空串）。
 func (b *warpBackend) preferEndpoint(proto string) string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.lastGood == nil {
-		b.lastGood = loadEndpointCache(b.lastGoodPath())
+	if b.lastGood != nil {
+		v := b.lastGood[proto]
+		b.mu.Unlock()
+		return v
 	}
-	return b.lastGood[proto]
+	b.mu.Unlock()
+	loaded := loadEndpointCache(b.lastGoodPath())
+	b.mu.Lock()
+	if b.lastGood == nil {
+		b.lastGood = loaded
+	}
+	v := b.lastGood[proto]
+	b.mu.Unlock()
+	return v
 }
 
 // rememberEndpoint 记下某协议本次成功的端点并落盘。
@@ -1504,9 +1521,10 @@ func (b *warpBackend) Close() error {
 // SocksAddr 报告本地 SOCKS 监听地址（没有会话时为空）。
 func (b *warpBackend) SocksAddr() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.session == nil {
+	sess := b.session
+	b.mu.Unlock()
+	if sess == nil {
 		return ""
 	}
-	return b.session.SocksAddr()
+	return sess.SocksAddr()
 }

@@ -145,3 +145,48 @@ func TestMarkSubExitStoppedDoesNotBreakNormalConnect(t *testing.T) {
 		t.Fatalf("subExit stopped state = %s, want %s", got, StateIdle)
 	}
 }
+
+type reentrantStatusSink struct {
+	e     *Engine
+	lines int
+}
+
+func (s *reentrantStatusSink) OnLog(line string) {
+	s.lines++
+	_ = s.e.StatusJSON()
+}
+
+func TestFreshOpenVPNIDsDoesNotDeadlockOnStatusJSONDuringReport(t *testing.T) {
+	wb := newWarpBackend(t.TempDir())
+	e := &Engine{sess: newSession(), backend: wb}
+	sink := &reentrantStatusSink{e: e}
+	e.SetLogSink(sink)
+
+	wb.markOpenVPNFailed("node-a")
+	report := func(msg string) { e.sess.logf("[tunnel] %s", msg) }
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Case 1: skipped > 0
+		got1 := wb.freshOpenVPNIDs([]string{"node-a", "node-b"}, report)
+		if len(got1) != 1 || got1[0] != "node-b" {
+			t.Errorf("freshOpenVPNIDs skipped branch = %v, want [node-b]", got1)
+		}
+		// Case 2: all failed -> reset failure memory & report
+		wb.markOpenVPNFailed("node-b")
+		got2 := wb.freshOpenVPNIDs([]string{"node-a", "node-b"}, report)
+		if len(got2) != 2 {
+			t.Errorf("freshOpenVPNIDs reset branch = %v, want 2 items", got2)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("freshOpenVPNIDs deadlocked when report re-entered StatusJSON()")
+	}
+	if sink.lines < 2 {
+		t.Fatalf("expected >= 2 log lines via OnLog, got %d", sink.lines)
+	}
+}

@@ -40,10 +40,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -423,7 +426,10 @@ fun LanShareScreen(
     val en = AppLang.isEnglish(settings.lang)
     fun t(zh: String, s: String) = if (en && s.isNotEmpty()) s else zh
 
-    val lanIp = LocalNetwork.ipv4(ctx)
+    var lanIp by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        lanIp = withContext(Dispatchers.IO) { LocalNetwork.ipv4(ctx) }
+    }
     val port = if (settings.proxyPort in 1..65535) settings.proxyPort else 1080
     val host = if (settings.proxyLan) lanIp.ifBlank { "0.0.0.0" } else "127.0.0.1"
     val addr = "$host:$port"

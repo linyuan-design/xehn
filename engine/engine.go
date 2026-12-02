@@ -44,7 +44,7 @@ import (
 // Keep the doc comments of *bound* symbols ASCII: gomobile copies them into the
 // generated Java, and javac on a Chinese Windows defaults to GBK, which turns
 // any non-ASCII byte into "unmappable character" and fails the whole bind.
-const Version = "0.2.61"
+const Version = "0.2.62"
 
 // ErrNotWired is returned by the default backend: the UI and the state machine
 // are in place, the warpscout engine has not been moved in yet.
@@ -138,6 +138,7 @@ type Engine struct {
 	cancel        context.CancelFunc
 	tunFD         int
 	statsStop     chan struct{}
+	statsCancel   context.CancelFunc
 	tunProvider   TunProvider
 	subExitActive bool
 	// 地区测速的逐条回调（可空）。见 RegionProbeSink。
@@ -784,7 +785,9 @@ func (e *Engine) startStats() {
 		return
 	}
 	stop := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	e.statsStop = stop
+	e.statsCancel = cancel
 	// Latency is only meaningful with the system VPN up: without it the request
 	// never enters the tunnel and we would be measuring the phone's own uplink
 	// while labelling it "connection latency".
@@ -805,6 +808,7 @@ func (e *Engine) startStats() {
 	)
 	started := time.Now()
 	go func() {
+		defer cancel()
 		ticker := time.NewTicker(statsInterval)
 		defer ticker.Stop()
 		var lastTx, lastRx uint64
@@ -817,6 +821,12 @@ func (e *Engine) startStats() {
 				e.sess.setStats(0, 0, 0, 0, 0)
 				return
 			case <-ticker.C:
+			}
+			select {
+			case <-stop:
+				e.sess.setStats(0, 0, 0, 0, 0)
+				return
+			default:
 			}
 			tx, rx := e.dataCounters()
 			now := time.Now()
@@ -834,13 +844,21 @@ func (e *Engine) startStats() {
 			lastTx, lastRx, lastAt = tx, rx, now
 
 			if throughVPN && now.Sub(started) >= probeGrace {
-				ms, ok := warp.ProbeLatency(context.Background(), probeTimeout)
+				ms, ok := warp.ProbeLatency(ctx, probeTimeout)
+				if ctx.Err() != nil {
+					e.sess.setStats(0, 0, 0, 0, 0)
+					return
+				}
 				if ok {
 					latency = ms
 				}
 				act := guard.observe(now, ok, ms, bidirActive)
 				if !act.recoverNow && guard.shouldProbeSpeed(now, ok, ms, bidirActive, speedCheckInterval) {
-					bps, serr := warp.ProbeSystemThroughput(context.Background(), 64*1024, 6*time.Second)
+					bps, serr := warp.ProbeSystemThroughput(ctx, 64*1024, 6*time.Second)
+					if ctx.Err() != nil {
+						e.sess.setStats(0, 0, 0, 0, 0)
+						return
+					}
 					sAct := guard.observeSpeed(time.Now(), bps, serr)
 					if sAct.logLine != "" {
 						act.logLine = sAct.logLine
@@ -848,6 +866,10 @@ func (e *Engine) startStats() {
 					if sAct.recoverNow {
 						act.recoverNow = true
 					}
+				}
+				if ctx.Err() != nil {
+					e.sess.setStats(0, 0, 0, 0, 0)
+					return
 				}
 				if act.logLine != "" {
 					e.sess.logf("[守护] %s", act.logLine)
@@ -859,6 +881,12 @@ func (e *Engine) startStats() {
 					latency = 0
 					e.sess.markNeedsRecover()
 				}
+			}
+			select {
+			case <-stop:
+				e.sess.setStats(0, 0, 0, 0, 0)
+				return
+			default:
 			}
 			e.sess.setStats(latency, up, down, int64(tx), int64(rx))
 		}
@@ -1004,8 +1032,13 @@ func (g *androidHealthGuard) observeSpeed(now time.Time, bps int64, err error) a
 func (e *Engine) stopStats() {
 	e.mu.Lock()
 	stop := e.statsStop
+	cancel := e.statsCancel
 	e.statsStop = nil
+	e.statsCancel = nil
 	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if stop != nil {
 		close(stop)
 	}

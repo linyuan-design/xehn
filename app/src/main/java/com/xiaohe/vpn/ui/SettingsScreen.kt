@@ -345,9 +345,14 @@ fun SettingsScreen(
         var refreshing by remember { mutableStateOf(false) }
         var probing by remember { mutableStateOf(false) }
         val ovpnScope = rememberCoroutineScope()
-        // nodeVersion 作为 key：刷新完成后强制重新读一次 JSON（节点列表在 Go 侧缓存里）。
-        val nodes = remember(settings.openvpn, nodeVersion) {
-            if (settings.openvpn) EngineBridge.vpnGateNodes(ctx) else emptyList()
+        // 异步读取节点列表：避免 100+ 节点 JSON 与测速缓存读取阻塞 UI 重组。
+        var nodes by remember { mutableStateOf<List<VpnGateNode>>(emptyList()) }
+        LaunchedEffect(settings.openvpn, nodeVersion) {
+            nodes = if (settings.openvpn) {
+                withContext(Dispatchers.IO) { EngineBridge.vpnGateNodes(ctx) }
+            } else {
+                emptyList()
+            }
         }
         ActionRow(
             title = "出口地区",
@@ -594,7 +599,10 @@ fun SettingsScreen(
         // 监听在 0.0.0.0 时不能把它直接显示给用户：局域网里的电脑要填的是手机的
         // 真实 IP。引擎回填的是**实际**监听地址（端口可能是系统临时给的），
         // 没连上时才退回到设置里的预期值。
-        val lanIp = LocalNetwork.ipv4(ctx)
+        var lanIp by remember { mutableStateOf("") }
+        LaunchedEffect(Unit) {
+            lanIp = withContext(Dispatchers.IO) { LocalNetwork.ipv4(ctx) }
+        }
         val listened = state.socks.ifBlank { settings.proxyListenAddr() }
         val shownAddr = if (listened.startsWith("0.0.0.0:")) {
             lanIp.ifBlank { "0.0.0.0" } + listened.removePrefix("0.0.0.0")

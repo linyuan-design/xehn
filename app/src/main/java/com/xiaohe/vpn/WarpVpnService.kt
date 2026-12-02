@@ -19,6 +19,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +28,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -227,6 +230,17 @@ class WarpVpnService : VpnService() {
         private const val CONNECT_OUTCOME_TIMEOUT_MS = 6 * 60_000L
     }
 
+    private val tunLock = Any()
+    private val opMutex = Mutex()
+    private val generation = AtomicLong(0L)
+
+    @Volatile
+    private var activeConnectGen = 0L
+
+    @Volatile
+    private var stoppedCleanly = false
+
+    @Volatile
     private var tunFd = -1
 
     /**
@@ -253,7 +267,13 @@ class WarpVpnService : VpnService() {
      *   避免把正在 `connecting` 的普通/OpenVPN/Psiphon 会话状态机误置为 `idle`。
      */
     private fun closeTun(resetSubExitState: Boolean = false) {
-        if (resetSubExitState || tunPfd != null) {
+        val p = synchronized(tunLock) {
+            val cur = tunPfd
+            tunPfd = null
+            tunFd = -1
+            cur
+        }
+        if (resetSubExitState || p != null) {
             // 订阅出口：内核握着 tun fd 时必须先停内核再关 fd
             // （sing-tun 对着已关闭的 fd 读写会刷一串 "use of closed file"）。
             EngineBridge.peek()?.let { e ->
@@ -265,10 +285,9 @@ class WarpVpnService : VpnService() {
                 }
             }
         }
-        val p = tunPfd ?: return
-        tunPfd = null
-        tunFd = -1
-        runCatching { p.close() }
+        if (p != null) {
+            runCatching { p.close() }
+        }
     }
 
     /**
@@ -284,8 +303,12 @@ class WarpVpnService : VpnService() {
     @Volatile
     private var activeOpenVpnNodeId: String = ""
 
-    /** 自动重连用的协程作用域（随服务销毁回收）。 */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** 所有控制流与重连逻辑一律调度在 IO 线程，绝不占用 Android UI 主线程。 */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 独立收尾作用域：onDestroy 取消 scope 时不打断异步断开与 closeTun。 */
+    private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var prepareJob: Job? = null
     private var watchdog: Job? = null
 
     /**
@@ -298,80 +321,120 @@ class WarpVpnService : VpnService() {
     private var connectJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 只有「进程里还没有引擎」才可能是全新进程（例如系统重新拉起前台服务）：
-        // 这种情况补一条启动标记，否则闪退后重开只剩断掉的日志，看不出边界。
-        if (EngineBridge.peek() == null) CrashGuard.markStart(this, "Service")
+        // 只有「进程里还没有引擎」才可能是全新进程：丢进后台线程写启动标记，不堵主线程。
+        val needStartMark = EngineBridge.peek() == null
         when (intent?.action) {
             ACTION_DISCONNECT -> {
-                shutdown()
+                val gen = generation.incrementAndGet()
+                prepareJob?.cancel()
+                prepareJob = null
+                connectJob?.cancel()
+                connectJob = null
+                watchdog?.cancel()
+                watchdog = null
+                teardownScope.launch {
+                    if (needStartMark) CrashGuard.markStart(this@WarpVpnService, "Service")
+                    opMutex.withLock {
+                        shutdownLocked(gen)
+                    }
+                }
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
+                stoppedCleanly = false
                 startForegroundSafely(getString(R.string.notif_connecting))
-                startWatchdog()
-                val proto = intent.getStringExtra(EXTRA_PROTO) ?: SettingsStore.load(this).proto
-                // 账号必须在建 tun **之前**注册好：系统 VPN 一建立，DNS 查询就被
-                // 路由进还没通的隧道，注册域名会解析失败（真机日志里 MASQUE 就卡
-                // 在这一步：lookup api.cloudflareclient.com: no such host）。
-                scope.launch {
-                    withContext(Dispatchers.IO) {
-                        EngineBridge.prepareAccounts(this@WarpVpnService, proto)
+                val gen = generation.incrementAndGet()
+                prepareJob?.cancel()
+                connectJob?.cancel()
+                watchdog?.cancel()
+                val protoExtra = intent.getStringExtra(EXTRA_PROTO)
+                // 账号预注册与 TUN 建立全部在 Dispatchers.IO 执行：不阻塞主线程，同时按 generation
+                // 与 opMutex 严格串行化生命周期动作。
+                prepareJob = scope.launch {
+                    if (needStartMark) CrashGuard.markStart(this@WarpVpnService, "Service")
+                    val proto = protoExtra ?: SettingsStore.load(this@WarpVpnService).proto
+                    EngineBridge.prepareAccounts(this@WarpVpnService, proto)
+                    if (!isActive || generation.get() != gen) return@launch
+                    opMutex.withLock {
+                        if (!isActive || generation.get() != gen) return@withLock
+                        startWatchdog(gen)
+                        startConnect(intent, gen)
                     }
-                    startConnect(intent)
                 }
                 return START_NOT_STICKY
             }
             ACTION_SWITCH_PROTO -> {
+                stoppedCleanly = false
                 // 热切换：服务不退出、通知不重建，只换引擎里那条隧道。
                 startForegroundSafely(getString(R.string.notif_connecting))
-                switchProto(intent)
+                val gen = generation.incrementAndGet()
+                prepareJob?.cancel()
+                connectJob?.cancel()
+                watchdog?.cancel()
+                prepareJob = scope.launch {
+                    if (needStartMark) CrashGuard.markStart(this@WarpVpnService, "Service")
+                    switchProto(intent, gen)
+                }
                 return START_NOT_STICKY
             }
             else -> {
                 // 没有任何指令就进来了（例如系统重建服务）：绝不擅自建立 VPN。
                 // 建 VPN 必须是用户点出来的动作，这也是 START_NOT_STICKY 的理由。
-                EngineBridge.note("[vpn] 收到空指令，未做任何事")
+                scope.launch {
+                    if (needStartMark) CrashGuard.markStart(this@WarpVpnService, "Service")
+                    EngineBridge.note("[vpn] 收到空指令，未做任何事")
+                }
                 return START_NOT_STICKY
             }
         }
     }
 
     /**
-     * 协议热切换。
-     *
-     * 安卓没有「换一条隧道但系统 VPN 不动」的接口 —— 协议变了就必须重建 tun
-     * （MASQUE 用 1300 的 MTU、Psiphon 用 1500、其它用设置里的值）。所以这里的
-     * 「热」是指：**服务不退出、通知不重建、用户不用先点断开**，只把引擎里的
-     * 会话换掉，再用新协议连一次。整个过程约 1–3 秒。
+     * 协议热切换（运行在 IO 线程）。
      */
-    private fun switchProto(intent: Intent) {
-        val e = EngineBridge.peek()
-        if (e == null) {
-            startConnect(intent)
-            return
-        }
-        val target = intent.getStringExtra(EXTRA_PROTO) ?: SettingsStore.load(this).proto
-        EngineBridge.note("[vpn] 协议热切换 → $target")
-        activeOpenVpnNodeId = ""
-        connectJob?.cancel()
-        connectJob = null
-        runCatching { e.disconnect() }
-        runCatching { e.setVPNState(false) }
-        EngineBridge.refresh(e)
-        scope.launch {
-            // 等状态机回到 idle（最多 3 秒）；startConnect 内部还有一次 awaitIdle 兜底。
-            val deadline = System.currentTimeMillis() + 3000
-            while (System.currentTimeMillis() < deadline) {
-                EngineBridge.refresh(e)
-                val st = EngineBridge.state.value.state
-                if (st == "idle" || st == "error") break
-                delay(100)
+    private suspend fun switchProto(intent: Intent, gen: Long) {
+        var needWait = false
+        opMutex.withLock {
+            if (generation.get() != gen) return
+            val e = EngineBridge.peek()
+            if (e == null) {
+                startWatchdog(gen)
+                startConnect(intent, gen)
+                return
             }
-            startConnect(intent)
+            val target = intent.getStringExtra(EXTRA_PROTO) ?: SettingsStore.load(this).proto
+            EngineBridge.note("[vpn] 协议热切换 → $target")
+            activeOpenVpnNodeId = ""
+            connectJob?.cancel()
+            connectJob = null
+            runCatching { e.disconnect() }
+            runCatching { e.setVPNState(false) }
+            EngineBridge.refresh(e)
+            needWait = true
+        }
+        if (needWait) {
+            val e = EngineBridge.peek()
+            if (e != null) {
+                // 在互斥锁之外等待 idle，使后续「断开」操作可立即取消等待、无需干等 3 秒。
+                val deadline = System.currentTimeMillis() + 3000
+                while (System.currentTimeMillis() < deadline && generation.get() == gen) {
+                    EngineBridge.refresh(e)
+                    val st = EngineBridge.state.value.state
+                    if (st == "idle" || st == "error") break
+                    delay(100)
+                }
+            }
+        }
+        opMutex.withLock {
+            if (generation.get() != gen) return
+            startWatchdog(gen)
+            startConnect(intent, gen)
         }
     }
 
-    private fun startConnect(intent: Intent?) {
+    private fun startConnect(intent: Intent?, gen: Long = generation.get()) {
+        if (generation.get() != gen) return
+        activeConnectGen = gen
         val e = EngineBridge.engineOrCreate(this)
         val s = SettingsStore.load(this)
 
@@ -456,8 +519,12 @@ class WarpVpnService : VpnService() {
                 EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
                 e.setVPNState(false)
                 EngineBridge.refresh(e)
-                stopForegroundCompat()
-                stopSelf()
+                if (generation.get() == gen) {
+                    stoppedCleanly = true
+                    updateNotification()
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return
             }
             tunFd = fd
@@ -509,11 +576,14 @@ class WarpVpnService : VpnService() {
                     }
                     EngineBridge.note("[subout] $r")
                     if (!r.startsWith("订阅出口已启动")) {
-                        closeTun(resetSubExitState = true)
-                        e.setVPNState(false)
-                        EngineBridge.refresh(e)
-                        stopForegroundCompat()
-                        stopSelf()
+                        if (generation.get() == gen) {
+                            closeTun(resetSubExitState = true)
+                            e.setVPNState(false)
+                            EngineBridge.refresh(e)
+                            stoppedCleanly = true
+                            stopForegroundCompat()
+                            stopSelf()
+                        }
                         return@launch
                     }
                     // 数据面由 mihomo 接管，不经过 Engine.connect，所以要显式把会话
@@ -521,11 +591,15 @@ class WarpVpnService : VpnService() {
                     runCatching { e.markSubExitConnected(s.subCountry) }
                     e.setVPNState(true)
                     EngineBridge.refresh(e)
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
                 } catch (t: Throwable) {
                     EngineBridge.note("[subout] 订阅出口异常：${t.javaClass.simpleName}: ${t.message}")
-                    closeTun(resetSubExitState = true)
-                    e.setVPNState(false)
-                    EngineBridge.refresh(e)
+                    if (generation.get() == gen) {
+                        closeTun(resetSubExitState = true)
+                        e.setVPNState(false)
+                        EngineBridge.refresh(e)
+                    }
                 }
                 updateNotification()
             }
@@ -559,16 +633,19 @@ class WarpVpnService : VpnService() {
                 throw c
             } catch (t: Throwable) {
                 EngineBridge.note("[vpn] 连接流程异常：${t.javaClass.simpleName}: ${t.message}")
-                // 状态机可能停在 connecting：拉回 idle，别让下一次点击也连不上。
-                runCatching {
-                    e.disconnect()
-                    e.setVPNState(false)
+                if (generation.get() == gen) {
+                    // 状态机可能停在 connecting：拉回 idle，别让下一次点击也连不上。
+                    runCatching {
+                        e.disconnect()
+                        e.setVPNState(false)
+                    }
+                    EngineBridge.refresh(e)
+                    // 异常路径同样要把 tun 关掉，否则系统 VPN 会一直挂着。
+                    closeTun(resetSubExitState = true)
+                    stoppedCleanly = true
+                    stopForegroundCompat()
+                    stopSelf()
                 }
-                EngineBridge.refresh(e)
-                // 异常路径同样要把 tun 关掉，否则系统 VPN 会一直挂着。
-                closeTun()
-                stopForegroundCompat()
-                stopSelf()
             }
             updateNotification()
         }
@@ -1111,9 +1188,20 @@ class WarpVpnService : VpnService() {
                     i++
                     continue
                 }
-                tunPfd = pfd
                 val fd = pfd.fd
-                tunFd = fd
+                val aborted = synchronized(tunLock) {
+                    if (generation.get() != activeConnectGen) {
+                        true
+                    } else {
+                        tunPfd = pfd
+                        tunFd = fd
+                        false
+                    }
+                }
+                if (aborted) {
+                    runCatching { pfd.close() }
+                    return -1
+                }
                 EngineBridge.peek()?.let { e ->
                     // 必须回填 tun fd：引擎的延迟探测与出口看门狗（needRecover）只在
                     // tunFD>0 时工作 —— 漏掉这一步会得到「能上网但永远不会自动重连」。
@@ -1293,8 +1381,20 @@ class WarpVpnService : VpnService() {
                     i++
                     continue
                 }
-                tunPfd = pfd
-                tunFd = pfd.fd
+                val fd = pfd.fd
+                val aborted = synchronized(tunLock) {
+                    if (generation.get() != activeConnectGen) {
+                        true
+                    } else {
+                        tunPfd = pfd
+                        tunFd = fd
+                        false
+                    }
+                }
+                if (aborted) {
+                    runCatching { pfd.close() }
+                    return -1
+                }
                 EngineBridge.note(
                     "[vpn] 系统 VPN 已启用（tun fd=${pfd.fd}, MTU=$mtu" +
                         (if (i > 0) "，第 ${i + 1} 组：${v.label}" else "") + "）"
@@ -1672,13 +1772,14 @@ class WarpVpnService : VpnService() {
      * 「在连」—— 用户实测就是这样（39 分钟、0 B、网页打不开）。5 分钟内 3 次还不行
      * 就停手并把原因写清楚。
      */
-    private fun startWatchdog() {
+    private fun startWatchdog(gen: Long = generation.get()) {
         watchdog?.cancel()
         watchdog = scope.launch {
             var attempts = 0
             var windowStart = System.currentTimeMillis()
-            while (isActive) {
+            while (isActive && generation.get() == gen) {
                 delay(WATCHDOG_TICK_MS)
+                if (generation.get() != gen) break
                 if (!EngineBridge.state.value.needRecover) continue
                 // 健康守护关掉时只记录，不自动断开重连（按流量计费/需要绝对稳定的
                 // 场景，重连本身比断流更糟）。
@@ -1701,94 +1802,128 @@ class WarpVpnService : VpnService() {
                     break
                 }
                 attempts++
-                val s = SettingsStore.load(this@WarpVpnService)
-                val badNodeId = activeOpenVpnNodeId
-                if (s.openvpn && badNodeId.isNotEmpty() && s.openvpnNodeId.isEmpty()) {
-                    NodeProbeStore.rememberAll(
-                        this@WarpVpnService,
-                        listOf(badNodeId to NodeProbeStore.Probe(0, false, 0, now)),
-                    )
-                    EngineBridge.peek()?.let { runCatching { it.markOpenVPNNodeFailed(badNodeId) } }
-                    EngineBridge.note("[守护] 节点 $badNodeId 断流或半死卡顿，正在自动切换到下一个可用节点（第 $attempts/$RECOVER_MAX 次）…")
-                } else {
-                    EngineBridge.note("[守护] 出口断流或半死卡顿，正在自动重连（第 $attempts/$RECOVER_MAX 次）…")
-                }
-                activeOpenVpnNodeId = ""
-                EngineBridge.peek()?.let { e ->
-                    // 先断开：关掉 tun，系统 VPN 会短暂消失；紧接着 establish 新的。
-                    // 端点缓存由引擎在 Connect 开头清掉（不再优先试死掉的那个）。
-                    e.disconnect()
-                    e.setVPNState(false)
-                    EngineBridge.refresh(e)
+                opMutex.withLock {
+                    if (!isActive || generation.get() != gen) return@withLock
+                    val s = SettingsStore.load(this@WarpVpnService)
+                    val badNodeId = activeOpenVpnNodeId
+                    if (s.openvpn && badNodeId.isNotEmpty() && s.openvpnNodeId.isEmpty()) {
+                        NodeProbeStore.rememberAll(
+                            this@WarpVpnService,
+                            listOf(badNodeId to NodeProbeStore.Probe(0, false, 0, now)),
+                        )
+                        EngineBridge.peek()?.let { runCatching { it.markOpenVPNNodeFailed(badNodeId) } }
+                        EngineBridge.note("[守护] 节点 $badNodeId 断流或半死卡顿，正在自动切换到下一个可用节点（第 $attempts/$RECOVER_MAX 次）…")
+                    } else {
+                        EngineBridge.note("[守护] 出口断流或半死卡顿，正在自动重连（第 $attempts/$RECOVER_MAX 次）…")
+                    }
+                    activeOpenVpnNodeId = ""
+                    connectJob?.cancel()
+                    connectJob = null
+                    EngineBridge.peek()?.let { e ->
+                        // 先断开：关掉 tun，系统 VPN 会短暂消失；紧接着 establish 新的。
+                        // 端点缓存由引擎在 Connect 开头清掉（不再优先试死掉的那个）。
+                        runCatching { e.disconnect() }
+                        runCatching { e.setVPNState(false) }
+                        EngineBridge.refresh(e)
+                    }
                 }
                 delay(600)
-                startConnect(
-                    Intent(this@WarpVpnService, WarpVpnService::class.java).apply {
-                        action = ACTION_CONNECT
-                        putExtra(EXTRA_PROTO, s.proto)
-                        putExtra(EXTRA_PSIPHON, s.psiphon)
-                        putExtra(EXTRA_OPENVPN, s.openvpn)
-                    }
-                )
+                if (!isActive || generation.get() != gen) break
+                opMutex.withLock {
+                    if (!isActive || generation.get() != gen) return@withLock
+                    val s = SettingsStore.load(this@WarpVpnService)
+                    startConnect(
+                        Intent(this@WarpVpnService, WarpVpnService::class.java).apply {
+                            action = ACTION_CONNECT
+                            putExtra(EXTRA_PROTO, s.proto)
+                            putExtra(EXTRA_PSIPHON, s.psiphon)
+                            putExtra(EXTRA_OPENVPN, s.openvpn)
+                        },
+                        gen,
+                    )
+                }
             }
         }
     }
 
     /**
      * 连接失败的收尾：断开引擎 → 关 tun（= 系统 VPN 消失）→ 停前台服务。
-     *
-     * 为什么必须这么做：VPN 模式（psiphon / masque / wwarp / wg / awg）的系统 VPN 是
-     * 在 `connect()` **之前**建立的，而引擎只把会话状态打成 `error` —— 它碰不到
-     * tun fd（fd 归 Kotlin 的 ParcelFileDescriptor）。不在这里收，用户看到的就是
-     * 「连接失败，系统 VPN 却一直连着」，所有流量继续流进一个没人读的 tun。
-     *
-     * 与 [shutdown] 的区别：这里**不取消** connectJob（调用点就在这个协程里，
-     * 取消自己会在下一个挂起点抛 CancellationException），也不写「正常退出」标记。
      */
     private fun teardownAfterFailure(reason: String) {
-        EngineBridge.note("[vpn] $reason；关闭系统 VPN（失败不留残留）")
+        val gen = generation.incrementAndGet()
+        activeOpenVpnNodeId = ""
+        watchdog?.cancel()
+        watchdog = null
+        teardownScope.launch {
+            opMutex.withLock {
+                if (generation.get() != gen) return@withLock
+                EngineBridge.note("[vpn] $reason；关闭系统 VPN（失败不留残留）")
+                EngineBridge.peek()?.let { engine ->
+                    runCatching { engine.disconnect() }
+                    runCatching { engine.setVPNState(false) }
+                    EngineBridge.refresh(engine)
+                }
+                closeTun(resetSubExitState = true)
+                stoppedCleanly = true
+                if (generation.get() == gen) {
+                    updateNotification()
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun shutdownLocked(expectedGen: Long? = null) {
+        // 正常退出的标记：下次启动时 CrashGuard.markStart 靠它区分「上次是自己
+        // 停的」还是「上次被崩溃/系统杀掉」。
+        EngineBridge.note(CrashGuard.SHUTDOWN_MARK + "（服务停止，OpenVPN establish $tunEstablishCount 次）")
+        activeOpenVpnNodeId = ""
         EngineBridge.peek()?.let { engine ->
             runCatching { engine.disconnect() }
             runCatching { engine.setVPNState(false) }
             EngineBridge.refresh(engine)
         }
+        // 引擎只借用 tun fd，关它是本类的责任：不关的话系统 VPN 会一直挂着。
         closeTun(resetSubExitState = true)
-        updateNotification()
-        stopForegroundCompat()
-        stopSelf()
+        stoppedCleanly = true
+        if (expectedGen == null || generation.get() == expectedGen) {
+            updateNotification()
+            stopForegroundCompat()
+            stopSelf()
+        }
     }
 
-    private fun shutdown() {
-        // 正常退出的标记：下次启动时 CrashGuard.markStart 靠它区分「上次是自己
-        // 停的」还是「上次被崩溃/系统杀掉」。
-        EngineBridge.note(CrashGuard.SHUTDOWN_MARK + "（服务停止，OpenVPN establish $tunEstablishCount 次）")
-        // 先掐掉还在「等连接结果 / 测速」的那一轮，否则它会在断开之后再
-        // 发起一次 connect（表现就是「点了断开又自己连上」）。
-        activeOpenVpnNodeId = ""
+    /** 用户在系统设置里撤销授权，或启用了别的 VPN：必须异步收干净，不堵主线程。 */
+    override fun onRevoke() {
+        EngineBridge.note("[vpn] 系统撤销了 VPN 授权，正在断开")
+        val gen = generation.incrementAndGet()
+        prepareJob?.cancel()
+        prepareJob = null
         connectJob?.cancel()
         connectJob = null
         watchdog?.cancel()
         watchdog = null
-        EngineBridge.peek()?.let { engine ->
-            engine.disconnect()
-            engine.setVPNState(false)
-            EngineBridge.refresh(engine)
+        teardownScope.launch {
+            opMutex.withLock {
+                shutdownLocked(gen)
+            }
         }
-        // 引擎只借用 tun fd，关它是本类的责任：不关的话系统 VPN 会一直挂着。
-        closeTun(resetSubExitState = true)
-        stopForegroundCompat()
-        stopSelf()
-    }
-
-    /** 用户在系统设置里撤销授权，或启用了别的 VPN：必须收干净。 */
-    override fun onRevoke() {
-        EngineBridge.note("[vpn] 系统撤销了 VPN 授权，正在断开")
-        shutdown()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        shutdown()
+        if (!stoppedCleanly) {
+            val gen = generation.incrementAndGet()
+            prepareJob?.cancel()
+            connectJob?.cancel()
+            watchdog?.cancel()
+            teardownScope.launch {
+                opMutex.withLock {
+                    shutdownLocked(gen)
+                }
+            }
+        }
         scope.cancel()
         super.onDestroy()
     }
