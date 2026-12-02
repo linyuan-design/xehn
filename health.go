@@ -810,7 +810,7 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, coreLog io.Writer, l
 		return clientState{}, false
 	}
 
-	const maxAttempts = 4
+	const maxAttempts = 5
 	repairStartedAt := time.Now()
 	attempts := 0
 	slowRejects := 0

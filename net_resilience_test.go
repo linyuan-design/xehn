@@ -172,3 +172,20 @@ func TestOpenVPNFallbackProtosAndWorkingCacheCheck(t *testing.T) {
 		t.Fatal("mixed cache slice with one working endpoint must report true")
 	}
 }
+
+func TestOpenVPNHandshakeAndWarmupWindowByUnderlay(t *testing.T) {
+	awg := mustParseProto(protoAWG)
+	h2 := mustParseProto(protoMASQUEH2)
+	if got := openvpnHandshakeTimeoutFor(awg); got != 16 {
+		t.Fatalf("awg handshake timeout = %d, want 16", got)
+	}
+	if got := openvpnHandshakeTimeoutFor(h2); got != 22 {
+		t.Fatalf("masque-h2 handshake timeout = %d, want 22", got)
+	}
+	if got := openvpnWarmupWindowFor(awg); got != 18*time.Second {
+		t.Fatalf("awg warmup window = %s, want 18s", got)
+	}
+	if got := openvpnWarmupWindowFor(h2); got != 24*time.Second {
+		t.Fatalf("masque-h2 warmup window = %s, want 24s", got)
+	}
+}

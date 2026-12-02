@@ -305,6 +305,13 @@ func mihomoSocksProxy(port int) []kv {
 // costs the whole packet. TCP relays carry the same packets as a byte stream
 // (the base stack segments them), so they keep the default.
 func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
+	return mihomoOpenVPNProxyWithTimeout(p, capMTU, openvpnHandshakeTimeout)
+}
+
+func mihomoOpenVPNProxyWithTimeout(p ovpnProfile, capMTU, handshakeTimeout int) []kv {
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = openvpnHandshakeTimeout
+	}
 	p = normalizeOVPNProfile(p)
 	if p.Proto == "udp" && capMTU > 0 && (p.MTU <= 0 || p.MTU > capMTU) {
 		p.MTU = capMTU
@@ -364,7 +371,7 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	// ceiling, detached from the inbound's 5s dial timeout.
 	return append(out,
 		kv{k: "udp", v: true},
-		kv{k: "handshake-timeout", v: openvpnHandshakeTimeout},
+		kv{k: "handshake-timeout", v: handshakeTimeout},
 	)
 }
 
@@ -394,17 +401,25 @@ const (
 	// selector that lists itself ("loop is detected in ProxyGroup").
 	mihomoOpenVPNName  = "OpenVPN Exit"
 	mihomoOpenVPNGroup = "OPENVPN"
-	// openvpnHandshakeTimeout is the outbound's own ceiling. mihomo detaches it
-	// from the inbound dial timeout, so a slow public relay still completes the
-	// handshake while the first client request has already given up; the
-	// connect flow warms the tunnel with retries inside this window.
-	openvpnHandshakeTimeout = 13
+	// openvpnHandshakeTimeout is the outbound's own ceiling over WG/AWG.
+	// openvpnMasqueHandshakeTimeout gives MASQUE/MASQUE-H2 chains extra margin
+	// because TCP+TLS+H2 + OpenVPN + remote DNS regularly takes 10–20s on
+	// high-latency cross-border links.
+	openvpnHandshakeTimeout       = 16
+	openvpnMasqueHandshakeTimeout = 22
 	// psiphonUnderlayPortGap is the offset of the dedicated SOCKS inbound that
 	// exists only for Psiphon's own dials. Routing that inbound to the base
 	// protocol — instead of relying on process detection — is what makes the
 	// loop guard deterministic (Psiphon never reaches itself).
 	psiphonUnderlayPortGap = 1
 )
+
+func openvpnHandshakeTimeoutFor(run protoRun) int {
+	if run.isMASQUE() {
+		return openvpnMasqueHandshakeTimeout
+	}
+	return openvpnHandshakeTimeout
+}
 
 // underlaySocksPort is the localhost SOCKS port reserved for Psiphon's upstream.
 func underlaySocksPort(mixedPort int) int { return mixedPort + psiphonUnderlayPortGap }
@@ -657,10 +672,16 @@ func mihomoPeer(run protoRun, family string, host string, port int) ([]kv, error
 		// The inner packets default to mihomo's minimal mips stack; the
 		// bundled core ships with_gvisor, whose TCP stack is the more
 		// complete of the two.
+		hsTimeout := 5
+		if run.isH2() {
+			// TCP + TLS + HTTP/2 CONNECT-IP to Cloudflare anycast from mainland
+			// networks occasionally takes 5–7s on cold handshake.
+			hsTimeout = 8
+		}
 		return append(p,
 			kv{"congestion-controller", "bbr"},
 			kv{"ip-stack", []kv{{"mode", "gvisor"}}},
-			kv{"handshake-timeout", 5},
+			kv{"handshake-timeout", hsTimeout},
 		), nil
 	}
 

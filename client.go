@@ -471,7 +471,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		exit := append(mihomoOpenVPNProxy(profile, nestedMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
+		exit := append(mihomoOpenVPNProxyWithTimeout(profile, nestedMTU(opts.mtu), openvpnHandshakeTimeoutFor(run)), kv{"dialer-proxy", quoted(baseName)})
 		proxyBody = renderProxiesYAML([][]kv{base, exit})
 		egressName = mihomoOpenVPNName
 	case opts.psiphonMode:

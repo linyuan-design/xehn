@@ -1603,13 +1603,24 @@ func vpnGateQualityScore(n vpnGateNode) int64 {
 	if sessions < 0 {
 		sessions = 0
 	}
-	perUser := n.Speed / int64(sessions+5)
-	if sessions == 0 {
-		// Relays with zero active users are disproportionately half-broken or
-		// firewalled volunteers whose OpenVPN handshake hangs; rank them below
-		// proven-active relays without hiding them.
+	// Floor effective sessions at 15 so ultra-low-session relays (1–4 users,
+	// frequently half-firewalled or stale volunteer hosts whose OpenVPN
+	// handshakes time out) cannot get a 5–10x denominator boost over healthy
+	// relays carrying 20–50 active users.
+	effSessions := sessions
+	if effSessions < 15 {
+		effSessions = 15
+	}
+	perUser := n.Speed / int64(effSessions+5)
+	switch {
+	case sessions == 0:
+		// Zero-user relays are disproportionately broken/firewalled.
+		perUser /= 8
+	case sessions < 5:
+		// Very-low-session relays (1–4) also fail handshake at a high rate;
+		// keep them ahead of 0-session relays, but behind proven-active ones.
 		perUser /= 4
-	} else if sessions >= 60 {
+	case sessions >= 60:
 		perUser /= 2
 	}
 	lat := n.LatencyMS

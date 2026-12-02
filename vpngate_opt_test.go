@@ -36,6 +36,19 @@ func TestVPNGateQualityRankingPrefersUncrowdedFastRelays(t *testing.T) {
 	if zeroVsActive[0].IP != "61.73.154.77" {
 		t.Fatalf("expected active low-session relay ahead of 0-session relay, got %s", zeroVsActive[0].IP)
 	}
+
+	// Ultra-low-session zombie relays (1–2 sessions, often firewalled) must rank
+	// behind proven-active relays carrying 20–50 concurrent users.
+	zombieVsHealthy := []vpnGateNode{
+		{CountryShort: "KR", IP: "121.147.227.61", Port: 995, Proto: "tcp", Class: "residential", Speed: 707_866_628, Sessions: 2, PingMS: 30},
+		{CountryShort: "BY", IP: "46.53.211.80", Port: 995, Proto: "tcp", Class: "residential", Speed: 113_290_971, Sessions: 1, PingMS: 14},
+		{CountryShort: "JP", IP: "125.14.137.233", Port: 1595, Proto: "tcp", Class: "residential", Speed: 744_600_532, Sessions: 44, PingMS: 21},
+		{CountryShort: "KR", IP: "121.143.66.52", Port: 995, Proto: "tcp", Class: "residential", Speed: 457_988_801, Sessions: 30, PingMS: 31},
+	}
+	sortVPNGateNodesByLatency(zombieVsHealthy)
+	if zombieVsHealthy[0].IP != "125.14.137.233" || zombieVsHealthy[1].IP != "121.143.66.52" {
+		t.Fatalf("expected proven-active relays ahead of 1-2 session zombies, got %s, %s", zombieVsHealthy[0].IP, zombieVsHealthy[1].IP)
+	}
 }
 
 func TestMergeVPNGateNodesPreservesRareCountriesAndUpdatesFresh(t *testing.T) {
