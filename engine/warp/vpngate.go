@@ -626,7 +626,7 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 }
 
 // VPNGateQualityScore 综合带宽、在线会话人数与延迟估算单用户可用质量：
-// 惩罚 60 人以上拥挤节点与 0 会话半死节点，对齐桌面版排序。
+// 设 15 人等效下限并对 0 人、1–4 人低会话僵尸节点及 60 人以上拥挤节点降权，与桌面版保持一致。
 func VPNGateQualityScore(n VPNGateNode) int64 {
 	if n.SpeedBps <= 0 {
 		return 0
@@ -635,10 +635,17 @@ func VPNGateQualityScore(n VPNGateNode) int64 {
 	if sessions < 0 {
 		sessions = 0
 	}
-	perUser := int64(n.SpeedBps) / int64(sessions+5)
-	if sessions == 0 {
+	effSessions := sessions
+	if effSessions < 15 {
+		effSessions = 15
+	}
+	perUser := int64(n.SpeedBps) / int64(effSessions+5)
+	switch {
+	case sessions == 0:
+		perUser /= 8
+	case sessions < 5:
 		perUser /= 4
-	} else if sessions >= 60 {
+	case sessions >= 60:
 		perUser /= 2
 	}
 	lat := int64(n.LatencyMS)

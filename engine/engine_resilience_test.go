@@ -88,3 +88,26 @@ func TestUnderlayFallbacksOrder(t *testing.T) {
 		t.Fatalf("UnderlayFallbacks(awg) = %v, want %v", got, want)
 	}
 }
+
+func TestVPNGateDemotesLowSessionZombiesAndWidensMasqueHandshake(t *testing.T) {
+	nodes := []warp.VPNGateNode{
+		{ID: "kr-121.147.227.61-995", CC: "KR", Proto: "tcp", Class: "residential", SpeedBps: 707_866_628, Sessions: 2, PingMS: 30},
+		{ID: "by-46.53.211.80-995", CC: "BY", Proto: "tcp", Class: "residential", SpeedBps: 113_290_971, Sessions: 1, PingMS: 14},
+		{ID: "jp-125.14.137.233-1595", CC: "JP", Proto: "tcp", Class: "residential", SpeedBps: 744_600_532, Sessions: 44, PingMS: 21},
+		{ID: "kr-121.143.66.52-995", CC: "KR", Proto: "tcp", Class: "residential", SpeedBps: 457_988_801, Sessions: 30, PingMS: 31},
+	}
+	warp.SortVPNGateNodes(nodes)
+	if nodes[0].ID != "jp-125.14.137.233-1595" || nodes[1].ID != "kr-121.143.66.52-995" {
+		t.Fatalf("expected proven-active relays ahead of 1-2 session zombies, got %s, %s", nodes[0].ID, nodes[1].ID)
+	}
+
+	if got := warp.OpenVPNHandshakeWindow("awg", 4*time.Second); got != 14*time.Second {
+		t.Fatalf("awg handshake window (4s cfg) = %s, want 14s", got)
+	}
+	if got := warp.OpenVPNHandshakeWindow("masque-h2", 4*time.Second); got != 20*time.Second {
+		t.Fatalf("masque-h2 handshake window (4s cfg) = %s, want 20s", got)
+	}
+	if got := warp.OpenVPNHandshakeWindow("masque-h2", 0); got != 22*time.Second {
+		t.Fatalf("masque-h2 default handshake window = %s, want 22s", got)
+	}
+}

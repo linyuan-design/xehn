@@ -697,6 +697,7 @@ func OpenUnderlay(ctx context.Context, o OpenVPNOptions) (*Session, error) {
 			lastErr = errors.New("上游没有 netstack，OpenVPN 外层连接无处可拨（内部错误）")
 			continue
 		}
+		sess.Proto = proto
 		o.report(fmt.Sprintf("上游就绪（%s 出口 %s），经 WARP 拨节点…", proto, sess.ExitIP))
 		return sess, nil
 	}
@@ -1053,7 +1054,16 @@ func dialOpenVPNUpstream(
 
 	// TCP/UDP 都走 gVisor，系统的路由表完全不参与，所以这一步在系统 VPN
 	// 建起来之前就能完成。
-	conn, err := dialThroughStack(ctx, stack, cfg.Proto, nodeAddr, o.HandshakeTimeout)
+	underProto := firstNonEmpty(under.Proto, o.UnderlayProto)
+	dialTimeout := o.HandshakeTimeout
+	minDial := 10 * time.Second
+	if isMasqueProto(underProto) {
+		minDial = 14 * time.Second
+	}
+	if dialTimeout < minDial {
+		dialTimeout = minDial
+	}
+	conn, err := dialThroughStack(ctx, stack, cfg.Proto, nodeAddr, dialTimeout)
 	if err != nil {
 		under.Close()
 		return nil, nil, nil, fmt.Errorf("经 WARP 连接节点失败: %w", err)
@@ -1070,7 +1080,7 @@ func dialOpenVPNUpstream(
 		return nil, nil, nil, fmt.Errorf("OpenVPN 客户端初始化失败: %w", err)
 	}
 
-	hsCtx, hsCancel := context.WithTimeout(ctx, handshakeWindow(o.HandshakeTimeout))
+	hsCtx, hsCancel := context.WithTimeout(ctx, OpenVPNHandshakeWindow(underProto, o.HandshakeTimeout))
 	push, err = client.Handshake(hsCtx)
 	hsCancel()
 	if err != nil {
@@ -1136,18 +1146,28 @@ func dialThroughStack(ctx context.Context, stack *ipStack, proto, addr string, t
 	}
 }
 
-// handshakeWindow 收敛单次 OpenVPN 握手上限（默认 14s，最高 16s），避免死节点空等 25s。
-func handshakeWindow(d time.Duration) time.Duration {
+// OpenVPNHandshakeWindow 按底座协议返回单次 OpenVPN 握手超时上限：
+// WG/AWG 默认 16s（14–18s），MASQUE/MASQUE-H2 链默认 22s（20–24s），避免跨境 TCP+H2+OpenVPN 在建链最后几秒被误掐断。
+func OpenVPNHandshakeWindow(proto string, d time.Duration) time.Duration {
+	def, floor, ceil := 16*time.Second, 14*time.Second, 18*time.Second
+	if isMasqueProto(proto) {
+		def, floor, ceil = 22*time.Second, 20*time.Second, 24*time.Second
+	}
 	if d <= 0 {
-		return 14 * time.Second
+		return def
 	}
-	if d < 10*time.Second {
-		return 10 * time.Second
+	w := d * 2
+	if w < floor {
+		return floor
 	}
-	if d*2 > 16*time.Second {
-		return 16 * time.Second
+	if w > ceil {
+		return ceil
 	}
-	return d * 2
+	return w
+}
+
+func handshakeWindow(d time.Duration) time.Duration {
+	return OpenVPNHandshakeWindow(protoAWG, d)
 }
 
 // openVPNTunFromPush 把 PUSH_REPLY 转成 VpnService 需要的参数。

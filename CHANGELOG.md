@@ -5,6 +5,12 @@
 
 ---
 
+## 0.2.59
+
+- **同步桌面版低会话僵尸节点降权与 MASQUE 握手窗口适配**：
+  - Go 引擎（`VPNGateQualityScore`）与 Kotlin 排序（`VpnGateNode.qualityScore`）统一引入 15 人等效分母下限，并对 0 人（`1/8`）及 1–4 人极低会话节点（`1/4`）降权，避免实测失活的 1–2 人僵尸节点长期霸占候选前排；
+  - `OpenUnderlay` 记录实际建链成功的底座协议，`OpenVPNHandshakeWindow` 按底座自适应设置握手与拨号超时（`WG/AWG` 14–18s，`MASQUE/MASQUE-H2` 20–24s），避免切到 `MASQUE-H2` 跨海链路时握手提前被掐断。
+
 ## 0.2.58
 
 - **对齐桌面版底层抗阻断与节点稳定性加固**：

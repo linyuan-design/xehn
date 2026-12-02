@@ -127,6 +127,7 @@ type Session struct {
 	// hostResolveFirst：内部 SOCKS 桥连的是节点域名，先宿主解析（见 socksPath）。
 	hostResolveFirst bool
 	Endpoint string
+	Proto    string
 	ExitIP   string
 	Country  string
 	Colo     string

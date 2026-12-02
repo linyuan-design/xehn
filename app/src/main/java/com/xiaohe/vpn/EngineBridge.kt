@@ -582,15 +582,16 @@ data class VpnGateNode(
         else -> "未分类"
     }
 
-    /** 综合带宽、在线人数与延迟估算单用户质量（惩罚 60+ 拥挤节点与 0 会话半死节点）。 */
+    /** 综合带宽、在线人数与延迟估算单用户质量（设 15 人等效下限，惩罚 0/1–4 人低会话僵尸节点与 60+ 拥挤节点）。 */
     fun qualityScore(): Long {
         if (speedBps <= 0) return 0L
         val sess = sessions.coerceAtLeast(0)
-        var perUser = speedBps.toLong() / (sess + 5L)
-        if (sess == 0) {
-            perUser /= 4L
-        } else if (sess >= 60) {
-            perUser /= 2L
+        val effSess = sess.coerceAtLeast(15)
+        var perUser = speedBps.toLong() / (effSess + 5L)
+        when {
+            sess == 0 -> perUser /= 8L
+            sess < 5 -> perUser /= 4L
+            sess >= 60 -> perUser /= 2L
         }
         var lat = (if (latencyMs > 0) latencyMs else pingMs).toLong()
         if (lat <= 0L) lat = 100L
