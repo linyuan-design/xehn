@@ -897,17 +897,13 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	if measured > 0 {
 		stageMsg(fmt.Sprintf("[%s] 中继速度记忆：%d 个有实测记录，排序已按实测速度优先", label, measured))
 	}
-	batches := splitOpenVPNBatches(relays, opts.openvpnRegion, openvpnRaceBatchSize)
-	if len(batches) == 0 {
-		return fmt.Errorf("VPN Gate 没有有效的 OpenVPN 节点配置，请刷新节点后重试")
-	}
-	stageMsg(fmt.Sprintf("[%s] 出口候选：%d 个基础端点 × %d 个 VPN Gate 节点（单批并发 %d 路，最多 %d 批）",
-		label, len(cands), len(relays), openvpnRaceBatchSize, min(openvpnMaxRaceBatches, len(batches))))
+	stageMsg(fmt.Sprintf("[%s] 出口候选：%d 个基础端点 × %d 个 VPN Gate 节点（最多尝试 %d 组）",
+		label, len(cands), len(relays), min(openvpnMaxAttempts, len(cands)*len(relays))))
 
 	var lastErr error
-	batchesRun := 0
-	slowBatches := 0
-	batchIdx := 0
+	tried := 0
+	slowRejects := 0
+	relayIdx := 0
 	anyBaseConfirmed := false
 	var (
 		bestSlowBase cachedEndpoint
@@ -935,96 +931,91 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		activateSessionGuard(opts, state)
 		return nil
 	}
-
-	for _, ce := range cands {
-		baseConfirmed := false
-		for batchIdx < len(batches) && batchesRun < openvpnMaxRaceBatches {
+	for baseIdx, ce := range cands {
+		var baseTrack openvpnBaseTracker
+		hasMoreBases := baseIdx < len(cands)-1
+		for step := 0; step < len(relays); step++ {
+			if tried >= openvpnMaxAttempts {
+				break
+			}
+			// A cancelled attempt must stop the retry loop here: without this
+			// the loop kept going, started core after core, and finally
+			// reported success for an attempt the user had already abandoned.
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			tried++
+			node := relays[relayIdx%len(relays)]
+			relayIdx++
+			opts.openvpnNode = &node
 			if !opts.openvpnAcceptSlow && time.Since(startedAt) >= openvpnSpeedGateDeadline {
 				opts.openvpnAcceptSlow = true
 				stageMsg(fmt.Sprintf("[%s] 连接已耗时 %ds，后续可用中继将直接放行不再挑剔测速",
 					label, int(time.Since(startedAt).Seconds())))
 			}
-			batch := batches[batchIdx]
-			outcome, rerr := raceOpenVPNBatch(ctx, opts, ce, run, bin, cDir, label, batch, nil)
-			if ctx.Err() != nil {
-				return ctx.Err()
+			stageMsg(fmt.Sprintf("[%s] 基础端点 %s + 出口节点 %s（%s，组合 %d/%d）…",
+				label, ce.Endpoint, node.id(), node.CountryShort, tried, min(openvpnMaxAttempts, len(cands)*len(relays))))
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)
+			if serr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var slow *slowRelayError
+				if errors.As(serr, &slow) {
+					// The relay works; only its throughput is unusable. Keep it
+					// out of the failure memory — the speed memory already ranks
+					// it behind everything else — remember the fastest working
+					// candidate as a fallback, and try another relay.
+					baseTrack.record(node.id(), serr, hasMoreBases)
+					anyBaseConfirmed = true
+					if slow.bps > bestSlowBps {
+						nCopy := node
+						bestSlowBase = ce
+						bestSlowNode = &nCopy
+						bestSlowBps = slow.bps
+					}
+					lastErr = serr
+					slowRejects++
+					stageMsg(fmt.Sprintf("[%s] 出口速度偏慢（≈%d KB/s），换下一个中继…", label, slow.bps/1024))
+					if slowRejects >= openvpnSpeedRetries {
+						opts.openvpnAcceptSlow = true
+						stageMsg(fmt.Sprintf("[%s] 已连续 %d 个中继偏慢，后续优先保持连接、不再因速度换节点", label, slowRejects))
+					}
+					continue
+				}
 			}
-			if rerr != nil {
-				lastErr = rerr
-				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("基础端点 %s 并发竞速异常: %v", ce.Endpoint, rerr)))
-				break
+			if serr == nil {
+				return finishOpenVPN(state, node)
 			}
-			if outcome.baseDead {
-				lastErr = outcome.lastErr
-				markEndpointDead(opts, ce)
-				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("基础端点 %s 探活失败: %v", ce.Endpoint, outcome.baseErr)))
-				// Keep batchIdx unchanged so the next WARP base tests these same
-				// top relays instead of skipping them for a dead underlay.
-				break
-			}
-			if outcome.baseAlive {
-				baseConfirmed = true
+			lastErr = serr
+			fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("组合 %s + %s: %v", ce.Endpoint, node.id(), serr)))
+			// Deliberately NOT markEndpointDead: a relay failure says nothing
+			// about the WARP underlay, and evicting a healthy endpoint here would
+			// poison the scan cache for every later session.
+			rotateBase, markFailed := baseTrack.record(node.id(), serr, hasMoreBases)
+			if baseTrack.confirmed {
 				anyBaseConfirmed = true
 			}
-			batchIdx++
-			batchesRun++
-
-			if len(outcome.winners) == 0 {
-				lastErr = outcome.lastErr
-				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("基础端点 %s 第 %d 批 %d 个出口均未建链: %v",
-					ce.Endpoint, batchesRun, len(batch), lastErr)))
-				if !baseConfirmed {
-					break
-				}
-				continue
+			if markFailed {
+				// The relay itself failed; the phone client's 10-minute memory keeps
+				// the next attempt (or the automatic retry scan) off this node.
+				markVPNGateFailed(node.id())
 			}
-
-			best := outcome.winners[0]
-			pinWon := opts.openvpnNodePin != "" && best.node.id() == opts.openvpnNodePin
-			acceptNow := opts.openvpnAcceptSlow || pinWon || best.bps >= openvpnRaceFastBps ||
-				slowBatches >= openvpnSpeedRetries || batchIdx >= len(batches) || batchesRun >= openvpnMaxRaceBatches
-			if !acceptNow {
-				if best.bps > bestSlowBps {
-					nCopy := best.node
-					bestSlowBase = ce
-					bestSlowNode = &nCopy
-					bestSlowBps = best.bps
+			if rotateBase {
+				if !baseTrack.confirmed {
+					markEndpointDead(opts, ce)
 				}
-				slowBatches++
-				lastErr = &slowRelayError{bps: best.bps}
-				stageMsg(fmt.Sprintf("[%s] 本批最快出口 %s 速度偏慢（≈%d KB/s），再并发测一批寻找更快节点…",
-					label, best.node.id(), best.bps/1024))
-				continue
-			}
-
-			stageMsg(fmt.Sprintf("[%s] 竞速胜出：%s（实测 ≈ %d KB/s，本批 %d/%d 个可用），切换为正式连接…",
-				label, best.node.id(), best.bps/1024, len(outcome.winners), len(batch)))
-			for _, w := range outcome.winners {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				handoffOpts := opts
-				nodeCopy := w.node
-				handoffOpts.openvpnNode = &nodeCopy
-				handoffOpts.openvpnAcceptSlow = true
-				handoffOpts.openvpnRaceVerifiedBps = w.bps
-				state, serr := startAndVerify(ctx, handoffOpts, ce, run, bin, cDir, label, nil)
-				if serr == nil {
-					return finishOpenVPN(state, nodeCopy)
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				lastErr = serr
-				markVPNGateFailed(nodeCopy.id())
-				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("正式切入 %s + %s 失败: %v", ce.Endpoint, nodeCopy.id(), serr)))
-				stageMsg(fmt.Sprintf("[%s] 正式切入 %s 失败，尝试同批下一名可用节点…", label, nodeCopy.id()))
+				// A dead or DPI-dropped underlay fails every relay; move on to
+				// the next base endpoint instead of burning the remaining
+				// combinations on this one. Because relayIdx keeps advancing,
+				// the next base also tries fresh relays instead of repeating
+				// potentially dead relays[0..1].
+				stageMsg(fmt.Sprintf("[%s] 基础端点 %s 连续 %d 次中继握手超时，切换下一个基础端点…",
+					label, ce.Endpoint, baseTrack.timeouts))
+				break
 			}
 		}
-		if batchIdx >= len(batches) || batchesRun >= openvpnMaxRaceBatches {
+		if tried >= openvpnMaxAttempts {
 			break
 		}
 	}
@@ -1037,7 +1028,6 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		fbOpts := opts
 		fbOpts.openvpnNode = bestSlowNode
 		fbOpts.openvpnAcceptSlow = true
-		fbOpts.openvpnRaceVerifiedBps = bestSlowBps
 		if state, serr := startAndVerify(ctx, fbOpts, bestSlowBase, run, bin, cDir, label, nil); serr == nil {
 			return finishOpenVPN(state, *bestSlowNode)
 		} else if ctx.Err() != nil {
@@ -1060,7 +1050,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			return ferr
 		}
 	}
-	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 批并发探测后均未通过验证: %w", batchesRun, lastErr)
+	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
 }
 
 func openvpnWarmupWindowFor(run protoRun) time.Duration {

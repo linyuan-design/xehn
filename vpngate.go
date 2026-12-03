@@ -1433,7 +1433,7 @@ func vpnGateSpeedTier(bps int64) int {
 	switch {
 	case bps <= 0:
 		return 1
-	case bps >= openvpnRaceFastBps:
+	case bps >= openvpnMinBps:
 		return 0
 	default:
 		return 2
@@ -1534,7 +1534,7 @@ func preferLastGoodVPNGate(relays []vpnGateNode, pin, region string) []vpnGateNo
 		// "Last good" only remembers that a relay carried traffic, not that it
 		// was fast. A node measured below the floor must not be promoted over
 		// untested relays: that is exactly how the slow node stayed sticky.
-		if n.MeasuredBps > 0 && n.MeasuredBps < openvpnRaceFastBps {
+		if n.MeasuredBps > 0 && n.MeasuredBps < openvpnMinBps {
 			return relays
 		}
 		if i == 0 {

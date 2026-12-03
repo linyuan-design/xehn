@@ -1098,33 +1098,26 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 	// An OpenVPN exit downloads a larger payload: the same transfer also feeds
 	// the speed ranking, and 128 KiB cannot tell a healthy relay from one that
 	// merely avoided stalling.
-	if opts.openvpnMode && opts.openvpnRaceVerifiedBps > 0 {
-		// Concurrent batch racing already downloaded 256 KiB through this exact
-		// relay seconds ago, and fetchExitProbe above just proved HTTPS + DNS on
-		// the clean final core — skip redundant payload & DNS round-trips.
-		probe.MeasuredBps = opts.openvpnRaceVerifiedBps
-	} else {
-		payloadBytes, payloadTimeout := verifyPayloadBytes, verifyPayloadTimeout
-		if opts.openvpnMode {
-			payloadBytes, payloadTimeout = openvpnSpeedProbeBytes, openvpnSpeedProbeTimeout
-		}
-		logf("数据面验证：吞吐（下载载荷）…")
-		bps, terr := probeThroughput(opts.mixedPort, payloadBytes, payloadTimeout)
-		if terr != nil {
-			return probe, fmt.Errorf("隧道能握手但无法传输数据: %w", terr)
-		}
-		probe.MeasuredBps = bps
-		logf("吞吐验证成功")
+	payloadBytes, payloadTimeout := verifyPayloadBytes, verifyPayloadTimeout
+	if opts.openvpnMode {
+		payloadBytes, payloadTimeout = openvpnSpeedProbeBytes, openvpnSpeedProbeTimeout
+	}
+	logf("数据面验证：吞吐（下载载荷）…")
+	bps, terr := probeThroughput(opts.mixedPort, payloadBytes, payloadTimeout)
+	if terr != nil {
+		return probe, fmt.Errorf("隧道能握手但无法传输数据: %w", terr)
+	}
+	probe.MeasuredBps = bps
+	logf("吞吐验证成功")
 
-		// DNS, as its own line: the round-trip above proves it implicitly (every
-		// source is a hostname resolved inside the tunnel), so this is a report,
-		// not a gate - a third-party lookup service being unreachable must not
-		// fail a tunnel that just carried traffic.
-		if derr := probeDNSTunnel(opts.mixedPort); derr == nil {
-			logf("DNS 数据面验证成功")
-		} else {
-			logf("提示：DNS 复核服务不可用（" + derr.Error() + "）")
-		}
+	// DNS, as its own line: the round-trip above proves it implicitly (every
+	// source is a hostname resolved inside the tunnel), so this is a report,
+	// not a gate - a third-party lookup service being unreachable must not
+	// fail a tunnel that just carried traffic.
+	if derr := probeDNSTunnel(opts.mixedPort); derr == nil {
+		logf("DNS 数据面验证成功")
+	} else {
+		logf("提示：DNS 复核服务不可用（" + derr.Error() + "）")
 	}
 
 	if family != famV4 {
@@ -1229,34 +1222,19 @@ func measureDownBps(mixedPort, bytes int, timeout time.Duration) int64 {
 // returned bits per second cover the body transfer only (TLS setup and the
 // request are already done), which is what the speed floor compares.
 func probeThroughput(mixedPort, want int, timeout time.Duration) (int64, error) {
-	bps, _, err := probeThroughputCtx(context.Background(), mixedPort, want, timeout)
-	return bps, err
-}
-
-// probeThroughputCtx is the cancellable variant used by concurrent OpenVPN
-// racing. It returns both the achieved bytes/sec and total bytes transferred so
-// a slow-but-working relay that hit the per-probe timeout after delivering
-// real bytes can still be ranked instead of discarded as dead.
-func probeThroughputCtx(ctx context.Context, mixedPort, want int, timeout time.Duration) (int64, int64, error) {
-	pctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	tr := &http.Transport{
-		Proxy:             http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-		DisableKeepAlives: true,
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
+		},
 	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr}
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", want), nil)
+	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", want))
 	if err != nil {
-		return 0, 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	start := time.Now()
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(want)))
@@ -1266,12 +1244,12 @@ func probeThroughputCtx(ctx context.Context, mixedPort, want int, timeout time.D
 		bps = int64(float64(n) / elapsed)
 	}
 	if err != nil {
-		return bps, n, fmt.Errorf("传输中断于 %d/%d 字节: %w", n, want, err)
+		return bps, fmt.Errorf("传输中断于 %d/%d 字节: %w", n, want, err)
 	}
 	if n < int64(want) {
-		return bps, n, fmt.Errorf("仅收到 %d/%d 字节", n, want)
+		return bps, fmt.Errorf("仅收到 %d/%d 字节", n, want)
 	}
-	return bps, n, nil
+	return bps, nil
 }
 
 func mustParseURL(u string) *url.URL {

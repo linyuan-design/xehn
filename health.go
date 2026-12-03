@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -809,16 +810,11 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, coreLog io.Writer, l
 		return clientState{}, false
 	}
 
-	batches := splitOpenVPNBatches(relays, opts.openvpnRegion, openvpnRaceBatchSize)
-	if len(batches) == 0 {
-		logf("修复失败：VPN Gate 没有有效的 OpenVPN 节点配置")
-		return clientState{}, false
-	}
-
+	const maxAttempts = 5
 	repairStartedAt := time.Now()
-	batchesRun := 0
-	slowBatches := 0
-	batchIdx := 0
+	attempts := 0
+	slowRejects := 0
+	relayIdx := 0
 	var (
 		bestSlowBase cachedEndpoint
 		bestSlowNode *vpnGateNode
@@ -838,128 +834,67 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, coreLog io.Writer, l
 		logf("已切换到 VPN Gate " + node.id())
 		return state, true
 	}
-
-	// Stop the degraded core once before starting concurrent race probes so
-	// the old WARP session does not collide with the new underlay dial.
-	if prev, serr := loadState(); serr == nil {
-		if kerr := stopRecordedCore(prev); kerr != nil {
-			logf(fmt.Sprintf("停止旧核心失败: %v", kerr))
-		}
-	}
-
-	for scanPass := 0; scanPass < 2; scanPass++ {
-		if scanPass == 1 {
-			if ctx.Err() != nil {
+	for baseIdx, ce := range bases {
+		var baseTrack openvpnBaseTracker
+		hasMoreBases := baseIdx < len(bases)-1
+		for step := 0; step < len(relays); step++ {
+			if attempts >= maxAttempts || ctx.Err() != nil {
 				break
 			}
 			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
 				logf("会话已断开，中止修复")
 				return clientState{}, false
 			}
-			logf("缓存基础端点全部不可达，重新扫描可用基础端点…")
-			invalidateScanCache(scanKeyFor(opts), opts.ipv6)
-			rescanOpts := opts
-			rescanOpts.scanNow = true
-			rescanOpts.earlyStop = connectEarlyStop
-			freshResults, freshRun, rerr := runCachedScan(ctx, rescanOpts)
-			if rerr != nil {
-				logf(fmt.Sprintf("重新扫描基础端点失败: %v", rerr))
-				break
+			attempts++
+			node := relays[relayIdx%len(relays)]
+			relayIdx++
+			opts.openvpnNode = &node
+			if !opts.openvpnAcceptSlow && time.Since(repairStartedAt) >= 30*time.Second {
+				opts.openvpnAcceptSlow = true
 			}
-			run = freshRun
-			bases = nextCandidates(freshResults, nil, connectMaxAttempts)
-			if len(bases) == 0 {
-				logf("重新扫描未发现可用基础端点")
-				break
+			logf(fmt.Sprintf("切换出口 %s（%s），基础端点 %s（第 %d/%d 次）…",
+				node.id(), node.CountryShort, ce.Endpoint, attempts, maxAttempts))
+			if prev, serr := loadState(); serr == nil {
+				if kerr := stopRecordedCore(prev); kerr != nil {
+					logf(fmt.Sprintf("停止旧核心失败: %v", kerr))
+				}
 			}
-		}
-
-		anyBaseAlive := false
-		for baseIdx, ce := range bases {
-			baseConfirmed := false
-			hasMoreBases := baseIdx < len(bases)-1
-			for batchIdx < len(batches) && batchesRun < openvpnRepairMaxRaceBatches {
-				if ctx.Err() != nil {
-					break
-				}
-				if cur, cerr := loadState(); cerr == nil && !cur.Connected {
-					logf("会话已断开，中止修复")
-					return clientState{}, false
-				}
-				if !opts.openvpnAcceptSlow && time.Since(repairStartedAt) >= 30*time.Second {
-					opts.openvpnAcceptSlow = true
-				}
-				batch := batches[batchIdx]
-				outcome, rerr := raceOpenVPNBatch(ctx, opts, ce, run, bin, cDir, "OpenVPN", batch, logf)
-				if ctx.Err() != nil {
-					return clientState{}, false
-				}
-				if rerr != nil {
-					logf(fmt.Sprintf("基础端点 %s 并发修复探测失败: %v", ce.Endpoint, rerr))
-					break
-				}
-				if outcome.baseDead {
-					if hasMoreBases || scanPass == 0 {
-						markEndpointDead(opts, ce)
-					}
-					logf(fmt.Sprintf("基础端点 %s 探活失败，切换下一个基础端点…", ce.Endpoint))
-					break
-				}
-				if outcome.baseAlive {
-					baseConfirmed = true
-					anyBaseAlive = true
-				}
-				batchIdx++
-				batchesRun++
-
-				if len(outcome.winners) == 0 {
-					logf(fmt.Sprintf("基础端点 %s 第 %d 批 %d 个出口均未建链", ce.Endpoint, batchesRun, len(batch)))
-					if !baseConfirmed {
-						break
-					}
-					continue
-				}
-
-				best := outcome.winners[0]
-				acceptNow := opts.openvpnAcceptSlow || best.bps >= openvpnRaceFastBps ||
-					slowBatches >= openvpnSpeedRetries || batchIdx >= len(batches) || batchesRun >= openvpnRepairMaxRaceBatches
-				if !acceptNow {
-					if best.bps > bestSlowBps {
-						nCopy := best.node
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, "OpenVPN", nil)
+			if serr != nil {
+				var slow *slowRelayError
+				if errors.As(serr, &slow) {
+					baseTrack.record(node.id(), serr, hasMoreBases)
+					if slow.bps > bestSlowBps {
+						nCopy := node
 						bestSlowBase = ce
 						bestSlowNode = &nCopy
-						bestSlowBps = best.bps
+						bestSlowBps = slow.bps
 					}
-					slowBatches++
-					logf(fmt.Sprintf("本批最快出口 %s 速度偏慢（≈%d KB/s），继续并发探测下一批…", best.node.id(), best.bps/1024))
+					slowRejects++
+					logf(fmt.Sprintf("出口 %s 速度偏慢（≈%d KB/s），换下一个中继…", node.id(), slow.bps/1024))
+					if slowRejects >= openvpnSpeedRetries {
+						opts.openvpnAcceptSlow = true
+					}
 					continue
 				}
-
-				logf(fmt.Sprintf("修复竞速胜出：%s（实测 ≈ %d KB/s，本批 %d/%d 个可用），切入正式连接…",
-					best.node.id(), best.bps/1024, len(outcome.winners), len(batch)))
-				for _, w := range outcome.winners {
-					if cur, cerr := loadState(); cerr == nil && !cur.Connected {
-						logf("会话已断开，中止修复")
-						return clientState{}, false
-					}
-					handoffOpts := opts
-					nodeCopy := w.node
-					handoffOpts.openvpnNode = &nodeCopy
-					handoffOpts.openvpnAcceptSlow = true
-					handoffOpts.openvpnRaceVerifiedBps = w.bps
-					state, serr := startAndVerify(ctx, handoffOpts, ce, run, bin, cDir, "OpenVPN", nil)
-					if serr == nil {
-						return commitRepair(state, nodeCopy)
-					}
-					markVPNGateFailed(nodeCopy.id())
-					logf(fmt.Sprintf("正式切入出口 %s 失败: %v", nodeCopy.id(), serr))
+				rotateBase, markFailed := baseTrack.record(node.id(), serr, hasMoreBases)
+				if markFailed {
+					markVPNGateFailed(node.id())
 				}
+				logf(fmt.Sprintf("出口 %s 修复失败: %v", node.id(), serr))
+				if rotateBase {
+					if !baseTrack.confirmed {
+						markEndpointDead(opts, ce)
+					}
+					logf(fmt.Sprintf("基础端点 %s 连续 %d 次中继握手超时，切换下一个基础端点…",
+						ce.Endpoint, baseTrack.timeouts))
+					break
+				}
+				continue
 			}
-			if batchIdx >= len(batches) || batchesRun >= openvpnRepairMaxRaceBatches || ctx.Err() != nil {
-				break
-			}
+			return commitRepair(state, node)
 		}
-		if anyBaseAlive || batchIdx >= len(batches) || batchesRun >= openvpnRepairMaxRaceBatches || ctx.Err() != nil {
+		if attempts >= maxAttempts || ctx.Err() != nil {
 			break
 		}
 	}
@@ -971,7 +906,6 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, coreLog io.Writer, l
 		fbOpts := opts
 		fbOpts.openvpnNode = bestSlowNode
 		fbOpts.openvpnAcceptSlow = true
-		fbOpts.openvpnRaceVerifiedBps = bestSlowBps
 		if state, serr := startAndVerify(ctx, fbOpts, bestSlowBase, run, bin, cDir, "OpenVPN", nil); serr == nil {
 			return commitRepair(state, *bestSlowNode)
 		}
