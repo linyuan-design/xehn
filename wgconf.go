@@ -309,6 +309,13 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 }
 
 func mihomoOpenVPNProxyWithTimeout(p ovpnProfile, capMTU, handshakeTimeout int) []kv {
+	return mihomoOpenVPNProxyNamed(mihomoOpenVPNName, p, capMTU, handshakeTimeout)
+}
+
+func mihomoOpenVPNProxyNamed(name string, p ovpnProfile, capMTU, handshakeTimeout int) []kv {
+	if name == "" {
+		name = mihomoOpenVPNName
+	}
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = openvpnHandshakeTimeout
 	}
@@ -317,7 +324,7 @@ func mihomoOpenVPNProxyWithTimeout(p ovpnProfile, capMTU, handshakeTimeout int) 
 		p.MTU = capMTU
 	}
 	out := []kv{
-		{k: "name", v: quoted(mihomoOpenVPNName)},
+		{k: "name", v: quoted(name)},
 		{k: "type", v: "openvpn"},
 		{k: "server", v: p.Remote},
 		{k: "port", v: p.Port},

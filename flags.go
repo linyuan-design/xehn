@@ -134,6 +134,10 @@ type options struct {
 	// is spent, so the next working relay is kept even if it is still slow:
 	// slow beats nothing.
 	openvpnAcceptSlow bool
+	// openvpnRaceVerifiedBps carries the throughput measured during concurrent
+	// batch racing so the clean final-core handoff only runs a light payload
+	// check instead of repeating the full 512 KiB download.
+	openvpnRaceVerifiedBps int64
 
 	// coreLog, set by the GUIs, receives a copy of the core process's
 	// stdout/stderr for the log panel. Never a flag.
