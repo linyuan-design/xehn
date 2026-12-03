@@ -52,9 +52,9 @@ const (
 	// openvpnBaseProbeTimeoutWG / MASQUE bound the independent WARP underlay
 	// liveness check that warms up and verifies the WARP base before launching
 	// the concurrent OpenVPN workers.
-	openvpnBaseProbeTimeoutWG     = 8 * time.Second
-	openvpnBaseProbeTimeoutMASQUE = 11 * time.Second
-	openvpnBaseProbeReqTimeout    = 4 * time.Second
+	openvpnBaseProbeTimeoutWG     = 9 * time.Second
+	openvpnBaseProbeTimeoutMASQUE = 12 * time.Second
+	openvpnBaseProbeReqTimeout    = 5 * time.Second
 )
 
 func openvpnBaseProbeTimeoutFor(run protoRun) time.Duration {
@@ -168,7 +168,7 @@ func renderOpenVPNRaceConfig(opts options, ce cachedEndpoint, run protoRun, batc
 	renderOpts.ipv6 = false
 
 	baseName := mihomoName(run)
-	baseProxy, err := mihomoProxy(renderOpts, baseName, endpoint, run, opts.mtu, confDNSList(renderOpts))
+	baseProxy, err := mihomoProxy(renderOpts, baseName, endpoint, run, opts.mtu, []string{"1.1.1.1", "1.0.0.1"})
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +244,17 @@ func probeBaseOverHTTP(ctx context.Context, port int, window time.Duration) (tim
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr}
+	client := &http.Client{
+		Transport: tr,
+		// Do NOT follow 301/302 redirects (e.g. http://1.1.1.1/cdn-cgi/trace ->
+		// https://1.1.1.1/cdn-cgi/trace): a 301 from Cloudflare's edge already
+		// proves the WARP underlay carried a full TCP+HTTP round-trip; following
+		// it into a second TLS 1.3 handshake doubled cold-probe latency and
+		// caused healthy 200-350ms endpoints to time out.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	// Use Cloudflare's literal edge trace URL first (zero DNS round-trip on a
 	// cold WireGuard/MASQUE handshake, ~1ms beyond the WARP exit), falling back
@@ -305,7 +315,17 @@ func warmupOpenVPNQuiet(ctx context.Context, port int, window time.Duration) (ti
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr}
+	client := &http.Client{
+		Transport: tr,
+		// Do NOT follow 301/302 redirects (e.g. http://1.1.1.1/cdn-cgi/trace ->
+		// https://1.1.1.1/cdn-cgi/trace): a 301 from Cloudflare's edge already
+		// proves the WARP underlay carried a full TCP+HTTP round-trip; following
+		// it into a second TLS 1.3 handshake doubled cold-probe latency and
+		// caused healthy 200-350ms endpoints to time out.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	const target = "http://www.gstatic.com/generate_204"
 	started := time.Now()

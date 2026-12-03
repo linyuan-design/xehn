@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -360,6 +363,36 @@ func TestRunOpenVPNRacePinnedNodePriorityAndFallback(t *testing.T) {
 	)
 	if len(outB.winners) != 1 || outB.winners[0].node.id() != batch[1].id() {
 		t.Fatalf("subcase B: ready fallback should win when pinned node hangs, got %+v", outB.winners)
+	}
+}
+
+func TestProbeBaseOverHTTPDoesNotFollowRedirect(t *testing.T) {
+	// Mock HTTP proxy that immediately returns 301 -> https://1.1.1.1/cdn-cgi/trace.
+	// If probeBaseOverHTTP tried to follow the redirect, it would issue a second
+	// CONNECT request (which this mock rejects / fails the test).
+	var reqCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		if r.Method == http.MethodConnect {
+			t.Errorf("probeBaseOverHTTP must not follow 301 redirect into HTTPS CONNECT")
+			http.Error(w, "no connect", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Location", "https://1.1.1.1/cdn-cgi/trace")
+		w.WriteHeader(http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	lat, err := probeBaseOverHTTP(context.Background(), port, 2*time.Second)
+	if err != nil {
+		t.Fatalf("probeBaseOverHTTP failed on 301 response: %v", err)
+	}
+	if reqCount != 1 {
+		t.Fatalf("expected exactly 1 request without following redirect, got %d", reqCount)
+	}
+	if lat < 0 {
+		t.Fatalf("invalid latency: %v", lat)
 	}
 }
 
