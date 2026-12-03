@@ -489,7 +489,36 @@ func TestLiveOpenVPNConcurrentRace(t *testing.T) {
 		t.Fatalf("expected at least 1 live winner from top 3 cached relays")
 	}
 
-	// Subtest 2: Dead WARP base fast-fail (~7s) without blacklisting relays.
+	// Subtest 2: Full clean handoff right after Subtest 1 (iterating winners
+	// fastest-first just like runConnectOpenVPN) + clean disconnect.
+	var (
+		st   clientState
+		serr error
+	)
+	t2 := time.Now()
+	for _, w := range out.winners {
+		handoffOpts := opts
+		winNode := w.node
+		handoffOpts.openvpnNode = &winNode
+		handoffOpts.openvpnAcceptSlow = true
+		handoffOpts.openvpnRaceVerifiedBps = w.bps
+		st, serr = startAndVerify(ctx, handoffOpts, workingBase, run, mihomoBin, cDir, "LIVE-HANDOFF", nil)
+		if serr == nil {
+			break
+		}
+		t.Logf("handoff winner %s failed (%v), trying next winner…", winNode.id(), serr)
+	}
+	if serr != nil {
+		t.Fatalf("clean handoff startAndVerify failed on all %d winners: %v", len(out.winners), serr)
+	}
+	t.Logf("Subtest 2 (clean handoff) succeeded in %s: exit=%s country=%s bps=%d KB/s",
+		time.Since(t2).Round(time.Millisecond), st.ExitIP, st.Country, st.MeasuredBps/1024)
+	if st.CorePID > 0 {
+		_ = saveState(st)
+		_ = runDisconnectCmd(context.Background(), opts)
+	}
+
+	// Subtest 3: Dead WARP base fast-fail (~8s) without blacklisting relays.
 	deadBase := cachedEndpoint{Endpoint: "198.51.100.2:2408", IP: "198.51.100.2", Working: true}
 	t1 := time.Now()
 	outDead, err := raceOpenVPNBatch(ctx, opts, deadBase, run, mihomoBin, cDir, "LIVE-DEAD-BASE", batch, func(s string) {
@@ -499,32 +528,12 @@ func TestLiveOpenVPNConcurrentRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("raceOpenVPNBatch dead base: %v", err)
 	}
-	t.Logf("Subtest 2 (dead base) finished in %s: baseAlive=%v baseDead=%v failedIDs=%v",
+	t.Logf("Subtest 3 (dead base) finished in %s: baseAlive=%v baseDead=%v failedIDs=%v",
 		deadElapsed.Round(time.Millisecond), outDead.baseAlive, outDead.baseDead, outDead.failedIDs)
 	if !outDead.baseDead || len(outDead.failedIDs) != 0 {
 		t.Fatalf("expected baseDead=true and empty failedIDs, got baseDead=%v failedIDs=%v", outDead.baseDead, outDead.failedIDs)
 	}
 	if deadElapsed > 13*time.Second {
-		t.Fatalf("dead base took too long (%s), should fast-fail around ~7-9s", deadElapsed)
+		t.Fatalf("dead base took too long (%s), should fast-fail around ~8-10s", deadElapsed)
 	}
-
-	// Subtest 3: Full clean handoff on the winning relay + clean disconnect.
-	handoffOpts := opts
-	winNode := out.winners[0].node
-	handoffOpts.openvpnNode = &winNode
-	handoffOpts.openvpnAcceptSlow = true
-	handoffOpts.openvpnRaceVerifiedBps = out.winners[0].bps
-	t2 := time.Now()
-	st, serr := startAndVerify(ctx, handoffOpts, workingBase, run, mihomoBin, cDir, "LIVE-HANDOFF", nil)
-	if serr != nil {
-		t.Fatalf("clean handoff startAndVerify failed: %v", serr)
-	}
-	defer func() {
-		if st.CorePID > 0 {
-			_ = saveState(st)
-			_ = runDisconnectCmd(context.Background(), handoffOpts)
-		}
-	}()
-	t.Logf("Subtest 3 (clean handoff) succeeded in %s: exit=%s country=%s bps=%d KB/s",
-		time.Since(t2).Round(time.Millisecond), st.ExitIP, st.Country, st.MeasuredBps/1024)
 }

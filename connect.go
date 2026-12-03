@@ -984,7 +984,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 
 			best := outcome.winners[0]
 			pinWon := opts.openvpnNodePin != "" && best.node.id() == opts.openvpnNodePin
-			acceptNow := opts.openvpnAcceptSlow || pinWon || best.bps >= openvpnMinBps ||
+			acceptNow := opts.openvpnAcceptSlow || pinWon || best.bps >= openvpnRaceFastBps ||
 				slowBatches >= openvpnSpeedRetries || batchIdx >= len(batches) || batchesRun >= openvpnMaxRaceBatches
 			if !acceptNow {
 				if best.bps > bestSlowBps {

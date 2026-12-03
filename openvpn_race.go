@@ -29,22 +29,26 @@ const (
 	// openvpnRepairMaxRaceBatches bounds live health-repair batches (2 × 4 = 8 relays).
 	openvpnRepairMaxRaceBatches = 2
 	// openvpnRaceGraceWindow is the short comparison window after the first
-	// qualifying fast relay finishes: live peers already mid-handshake get 3s
-	// to report their measured speed so the fastest one wins without waiting
-	// the full handshake timeout for dead relays.
-	openvpnRaceGraceWindow = 3 * time.Second
+	// qualifying fast relay finishes: live peers already mid-handshake (or
+	// queued for their solo speed test) get 4s to report true solo speed so
+	// the fastest one wins without waiting the full handshake timeout for dead
+	// relays.
+	openvpnRaceGraceWindow = 4 * time.Second
 	// openvpnRaceSlowGraceWindow bounds how long we keep waiting for a fast
 	// peer after a slow-but-working relay (< openvpnMinBps) succeeds.
-	openvpnRaceSlowGraceWindow = 8 * time.Second
+	openvpnRaceSlowGraceWindow = 9 * time.Second
 	// openvpnRacePinGraceWindow bounds how long we wait for an explicitly
 	// pinned relay after a fallback peer has already succeeded.
 	openvpnRacePinGraceWindow = 10 * time.Second
-	// openvpnRaceSpeedBytes / Timeout measure real throughput during the race.
-	// 256 KiB separates fast (>150 KB/s, finishes in ~0.2-1.5s) from throttled
-	// (<50 KB/s) relays without saturating the shared WARP tunnel.
+	// openvpnRaceSpeedBytes / Timeout measure real solo throughput (serialized
+	// via a 1-slot semaphore so siblings do not split the shared WARP pipe).
+	// On a 256 KiB cold-TCP download over a 200-500ms double tunnel (and ISPs
+	// that shape cross-border UDP/TCP to ~1 Mbps / ~120 KB/s), healthy relays
+	// measure 75-200 KB/s, while stalled/throttled relays sit under 50 KB/s.
 	openvpnRaceSpeedBytes      = 256 * 1024
 	openvpnRaceSpeedTimeout    = 6 * time.Second
 	openvpnRacePartialMinBytes = 16 * 1024
+	openvpnRaceFastBps         = 75 * 1024
 	// openvpnBaseProbeTimeoutWG / MASQUE bound the independent WARP underlay
 	// liveness check that warms up and verifies the WARP base before launching
 	// the concurrent OpenVPN workers.
@@ -347,13 +351,23 @@ type openvpnRelayProbeResult struct {
 	err          error
 }
 
-// probeOpenVPNRaceRelay warms up one candidate OpenVPN tunnel on its dedicated
-// listener port and immediately runs a lightweight throughput download so peers
-// can be compared by real bandwidth rather than handshake latency alone.
-func probeOpenVPNRaceRelay(ctx context.Context, port int, warmupWindow time.Duration) openvpnRelayProbeResult {
+// probeOpenVPNRaceRelay warms up one candidate OpenVPN tunnel concurrently on
+// its dedicated listener port, then acquires speedSem (when non-nil) so only
+// one relay downloads 256 KiB across the shared WARP pipe at a time. That keeps
+// handshakes 4-way concurrent while measuring each relay's true solo bandwidth
+// instead of splitting the WARP pipe 3-4 ways.
+func probeOpenVPNRaceRelay(ctx context.Context, port int, warmupWindow time.Duration, speedSem chan struct{}) openvpnRelayProbeResult {
 	hsDur, err := warmupOpenVPNQuiet(ctx, port, warmupWindow)
 	if err != nil {
 		return openvpnRelayProbeResult{handshakeDur: hsDur, err: err}
+	}
+	if speedSem != nil {
+		select {
+		case speedSem <- struct{}{}:
+			defer func() { <-speedSem }()
+		case <-ctx.Done():
+			return openvpnRelayProbeResult{handshakeDur: hsDur, err: ctx.Err()}
+		}
 	}
 	bps, received, perr := probeThroughputCtx(ctx, port, openvpnRaceSpeedBytes, openvpnRaceSpeedTimeout)
 	if perr == nil && bps > 0 {
@@ -440,7 +454,7 @@ func runOpenVPNRace(
 		cfg.pinGraceWindow = openvpnRacePinGraceWindow
 	}
 	if cfg.minBps <= 0 {
-		cfg.minBps = openvpnMinBps
+		cfg.minBps = openvpnRaceFastBps
 	}
 	logf := cfg.logf
 	if logf == nil {
@@ -783,13 +797,16 @@ func raceOpenVPNBatch(
 
 	baseWindow := openvpnBaseProbeTimeoutFor(run)
 	warmupWindow := openvpnWarmupWindowFor(run)
+	// Serialize payload speed downloads across the shared WARP pipe while
+	// keeping OpenVPN handshakes 4-way concurrent.
+	speedSem := make(chan struct{}, 1)
 	outcome := runOpenVPNRace(
 		ctx,
 		batch,
 		openvpnRaceConfig{
 			baseEndpoint:    ce.Endpoint,
 			pinID:           opts.openvpnNodePin,
-			minBps:          openvpnMinBps,
+			minBps:          openvpnRaceFastBps,
 			acceptSlow:      opts.openvpnAcceptSlow,
 			fastGraceWindow: openvpnRaceGraceWindow,
 			slowGraceWindow: openvpnRaceSlowGraceWindow,
@@ -800,7 +817,7 @@ func raceOpenVPNBatch(
 			return probeBaseOverHTTP(pctx, basePort, baseWindow)
 		},
 		func(pctx context.Context, idx int, _ vpnGateNode) openvpnRelayProbeResult {
-			return probeOpenVPNRaceRelay(pctx, relayPorts[idx], warmupWindow)
+			return probeOpenVPNRaceRelay(pctx, relayPorts[idx], warmupWindow, speedSem)
 		},
 	)
 
