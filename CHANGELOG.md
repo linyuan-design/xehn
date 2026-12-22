@@ -5,6 +5,12 @@
 
 ---
 
+## 0.2.64
+
+- **CI 接入固定签名 keystore 与 Psiphon `client.config`**：
+  - GitHub Actions 通过 Repository Secrets（`ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）固定 debug APK 签名，后续版本可直接 `adb install -r` 覆盖升级无需卸载；
+  - GitHub Actions 通过 `PSIPHON_CLIENT_CONFIG_B64` 在构建时注入脱敏后的 Android 版 `assets/psiphon/client.config`，修复 Psiphon 出口提示缺少配置文件无法启动的问题。
+
 ## 0.2.63
 
 - **修复 OpenVPN 出口每次第 1 次 establish 必报 `IllegalArgumentException: Cannot set address`**：
