@@ -51,6 +51,41 @@ android {
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/DEPENDENCIES")
     }
 
+    // Fixed signing keystore (optional): keeps debug APK signatures identical across
+    // CI runs so `adb install -r` upgrades in place without uninstalling. Reads from
+    // CI environment variables first, then local gitignored `keystore.properties`.
+    val keystoreProps = java.util.Properties()
+    val keystorePropsFile = rootProject.file("keystore.properties")
+    if (keystorePropsFile.isFile) {
+        keystorePropsFile.inputStream().use { keystoreProps.load(it) }
+    }
+    val envKeystorePath = System.getenv("XEHN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val fixedStorePath = envKeystorePath
+        ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    val fixedStorePassword = System.getenv("XEHN_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    val fixedKeyAlias = System.getenv("XEHN_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    val fixedKeyPassword = System.getenv("XEHN_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+
+    if (envKeystorePath != null && !file(envKeystorePath).isFile) {
+        error("XEHN_KEYSTORE_PATH is set but file does not exist: $envKeystorePath")
+    }
+    if (fixedStorePath != null && fixedStorePassword != null && fixedKeyAlias != null && fixedKeyPassword != null) {
+        val ksFile = file(fixedStorePath)
+        if (ksFile.isFile) {
+            signingConfigs {
+                getByName("debug") {
+                    storeFile = ksFile
+                    storePassword = fixedStorePassword
+                    keyAlias = fixedKeyAlias
+                    keyPassword = fixedKeyPassword
+                }
+            }
+        }
+    }
+
     buildTypes {
         release {
             // 引擎是 Go 编译的原生库，R8 不参与；Kotlin 侧先不混淆，等真机跑通再开。

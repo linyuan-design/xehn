@@ -121,12 +121,74 @@ jobs:
             grep -q "${m}(" /tmp/engine-sigs.txt || { echo "Missing bound method: $m"; exit 1; }
           done
 
+      - name: Restore Psiphon client.config from secret (optional)
+        env:
+          PSIPHON_CLIENT_CONFIG_B64: ${{ secrets.PSIPHON_CLIENT_CONFIG_B64 }}
+        run: |
+          if [ -z "$PSIPHON_CLIENT_CONFIG_B64" ]; then
+            echo "::warning::PSIPHON_CLIENT_CONFIG_B64 secret not set; APK will ship without Psiphon client.config"
+            exit 0
+          fi
+          mkdir -p app/src/main/assets/psiphon
+          printf '%s' "$PSIPHON_CLIENT_CONFIG_B64" | tr -d '[:space:]' | base64 -d > app/src/main/assets/psiphon/client.config
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("app/src/main/assets/psiphon/client.config")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          for req in ("SponsorId", "PropagationChannelId", "RemoteServerListURLs"):
+              if not d.get(req):
+                  raise SystemExit(f"client.config missing required field: {req}")
+          print(f"Restored Psiphon client.config ({p.stat().st_size} bytes)")
+          PY
+
+      - name: Restore fixed signing keystore from secrets (optional)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set_count=0
+          [ -n "$ANDROID_KEYSTORE_B64" ] && set_count=$((set_count + 1))
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && set_count=$((set_count + 1))
+          [ -n "$ANDROID_KEY_ALIAS" ] && set_count=$((set_count + 1))
+          [ -n "$ANDROID_KEY_PASSWORD" ] && set_count=$((set_count + 1))
+          if [ "$set_count" -eq 0 ]; then
+            echo "::warning::Android signing secrets not set; APK will use ephemeral debug keystore"
+            exit 0
+          fi
+          if [ "$set_count" -ne 4 ]; then
+            echo "Incomplete Android signing secrets (${set_count}/4 set). Required: ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD"
+            exit 1
+          fi
+          KS_PATH="${RUNNER_TEMP}/xehn-signing.jks"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+          keytool -list -keystore "$KS_PATH" -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" >/dev/null
+          echo "XEHN_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+          echo "Fixed keystore restored for alias=${ANDROID_KEY_ALIAS}"
+
       - name: Build Android APK
+        env:
+          XEHN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          XEHN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          XEHN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
           ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
-          ls -lh app/build/outputs/apk/debug/*.apk
+          APK_FILE=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          ls -lh "$APK_FILE"
+          if unzip -l "$APK_FILE" | grep -q 'assets/psiphon/client.config'; then
+            echo "APK contains assets/psiphon/client.config: YES"
+          else
+            echo "APK contains assets/psiphon/client.config: NO"
+          fi
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs "$APK_FILE" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+
+      - name: Clean up temporary secrets
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/xehn-signing.jks" app/src/main/assets/psiphon/client.config
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
