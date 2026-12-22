@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -54,7 +56,7 @@ android {
     // Fixed signing keystore (optional): keeps debug APK signatures identical across
     // CI runs so `adb install -r` upgrades in place without uninstalling. Reads from
     // CI environment variables first, then local gitignored `keystore.properties`.
-    val keystoreProps = java.util.Properties()
+    val keystoreProps = Properties()
     val keystorePropsFile = rootProject.file("keystore.properties")
     if (keystorePropsFile.isFile) {
         keystorePropsFile.inputStream().use { keystoreProps.load(it) }
