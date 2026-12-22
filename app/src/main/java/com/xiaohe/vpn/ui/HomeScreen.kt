@@ -159,7 +159,13 @@ fun HomeScreen(
         )
         Spacer(Modifier.height(12.dp))
 
-        LogCard(shownLogs)
+        LogCard(
+            logs = shownLogs,
+            onClearLogs = {
+                frozenLogs = null
+                EngineBridge.clearLogs()
+            },
+        )
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -611,7 +617,10 @@ private fun LatencyRow(state: VpnState) {
 }
 
 @Composable
-private fun LogCard(logs: List<String>) {
+private fun LogCard(
+    logs: List<String>,
+    onClearLogs: () -> Unit,
+) {
     val ctx = LocalContext.current
     val ioScope = rememberCoroutineScope()
 
@@ -655,12 +664,12 @@ private fun LogCard(logs: List<String>) {
                 // 这里原来有个「运行日志」标题：卡片一窄它就被压成一列竖排字
                 // （运/行/日/志），占地方又没信息量，去掉；行数说明本身已经够用。
                 Text(
-                    "显示最近 ${minOf(logs.size, LOG_TAIL)} 行 · 共 ${logs.size} 行",
+                    "${minOf(logs.size, LOG_TAIL)}/${logs.size} 行",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 // 复制/导出拿的都是**完整**日志（不止界面上这 40 行）：排查问题时
                 // 前面那几行往往才是关键。
                 TextButton(
@@ -671,12 +680,22 @@ private fun LogCard(logs: List<String>) {
                         cm?.setPrimaryClip(ClipData.newPlainText("xhwarp log", text))
                         EngineBridge.note("[ui] 日志已复制（${text.lineSequence().count()} 行）")
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) { Text("复制", style = MaterialTheme.typography.labelMedium) }
                 TextButton(
                     onClick = shareLogs,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) { Text("分享", style = MaterialTheme.typography.labelMedium) }
+                TextButton(
+                    onClick = onClearLogs,
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                ) {
+                    Text(
+                        "清空",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
             Spacer(Modifier.height(8.dp))
             if (logs.isEmpty()) {

@@ -537,12 +537,6 @@ func DialOpenVPN(ctx context.Context, o OpenVPNOptions) (*Session, error) {
 	// 出去的包换成下发的，回来的包换回来。
 	if peer, peerErr := netip.ParseAddr(tun.Address); peerErr == nil {
 		ex.natTo = peer
-		local := "未上报"
-		if a, ok := openVPNLocalAddrNow(); ok {
-			local = a.String()
-		}
-		o.report(fmt.Sprintf("数据面地址替换：tun %s ↔ 节点 %s（节点侧看到的仍是它分配的地址）",
-			local, tun.Address))
 	}
 	ex.startPump(context.Background())
 
@@ -1011,13 +1005,9 @@ func diagUnderlaySpeed(ctx context.Context, stack *ipStack, report func(string))
 	one := measure(1)
 	four := measure(speedProbeStreams)
 	if one <= 0 && four <= 0 {
-		report("诊断：WARP 上游吞吐测不出来（下载没数据）")
+		report("诊断：WARP 上游吞吐测不出来")
 		return
 	}
-	// 单流 / 四流一起报：单流远低于四流 → 每条流的窗口/拥塞控制在拖后腿；
-	// 两者接近且都很低 → 整条 WARP 链路被限速（换节点没用）。
-	report(fmt.Sprintf("诊断：WARP 上游 1 流 ≈ %d KB/s，4 流 ≈ %d KB/s",
-		one/1024, four/1024))
 }
 
 var diagUpstreamOnce atomic.Bool

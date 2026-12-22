@@ -232,7 +232,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	o.report(fmt.Sprintf("候选端点 %d 个 × 端口 %v（%s），预算 %s", len(cands), o.Ports, o.Proto, o.Budget))
 
 	// 端口在外层、端点在内存：先在同一个端口上把候选试一遍，再换端口。
 	// 这样「端口被墙」的网络能在第一轮就排掉端口，而不用为每个端点把
@@ -256,7 +255,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			if !tn.handshake(ctx, endpoint, o.HandshakeTimeout) {
 				continue
 			}
-			o.report(fmt.Sprintf("%s 握手成功，验证出口…", endpoint))
 			start := time.Now()
 			body, why, passed := egressProbeReason(ctx, tn, o.VerifyTimeout)
 			if !passed {
@@ -319,7 +317,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 					if !tn.handshake(ctx, endpoint, o.HandshakeTimeout) {
 						continue
 					}
-					o.report(fmt.Sprintf("%s 握手成功，验证出口…", endpoint))
 					start := time.Now()
 					body, why, passed := egressProbeReason(ctx, tn, o.VerifyTimeout)
 					if !passed {

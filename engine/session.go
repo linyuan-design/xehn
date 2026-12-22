@@ -109,7 +109,9 @@ func (s *session) transition(to string, apply func(*Snapshot)) error {
 		apply(&s.snap)
 	}
 	s.mu.Unlock()
-	s.logf("[session] %s -> %s", from, to)
+	if to == StateError {
+		s.logf("[session] %s -> %s", from, to)
+	}
 	return nil
 }
 

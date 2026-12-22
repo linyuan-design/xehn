@@ -494,7 +494,6 @@ class WarpVpnService : VpnService() {
             // 直接写 ""，等于在 Psiphon 出口下彻底关掉了这个功能。
             e.setSocksListen(if (s.localProxy || s.proxyLan) s.proxyListenAddr() else "")
             EngineBridge.installTunProvider(this, psiphonTunProvider)
-            EngineBridge.note("[vpn] Psiphon 出口：先建上游，就绪后再建系统 VPN")
             EngineBridge.refresh(e)
         } else if (openvpn) {
             // 2) OpenVPN 出口：**不能提前建 tun**。
@@ -510,7 +509,6 @@ class WarpVpnService : VpnService() {
             // 同上：节点出口下也要能开本地代理 / 局域网共享（拨号走这条节点）。
             e.setSocksListen(if (s.localProxy || s.proxyLan) s.proxyListenAddr() else "")
             EngineBridge.installTunProvider(this, openvpnTunProvider)
-            EngineBridge.note("[vpn] OpenVPN 出口：先握手拿地址，再建系统 VPN")
             EngineBridge.refresh(e)
         } else {
             // 2) 建系统 VPN。失败就明确报错，不进入连接流程。
@@ -536,17 +534,10 @@ class WarpVpnService : VpnService() {
             // 局域网上的 SOCKS5 入口，所以这里按设置决定。
             val socks = if (s.localProxy || s.proxyLan) s.proxyListenAddr() else ""
             e.setSocksListen(socks)
+            EngineBridge.note("[vpn] 系统 VPN 已启用（fd=$fd）")
             if (socks.isNotEmpty()) {
                 EngineBridge.note("[vpn] 本地代理已开启：$socks（局域网共享入口）")
             }
-            EngineBridge.note(
-                "[vpn] 系统 VPN 已启用（tun fd=$fd, MTU=" +
-                    when {
-                        psiphon -> PSIPHON_TUN_MTU
-                        proto.startsWith("masque") -> masqueTunMtu(s)
-                        else -> s.mtu
-                    } + "）"
-            )
             EngineBridge.refresh(e)
         }
 
@@ -716,12 +707,6 @@ class WarpVpnService : VpnService() {
 
         while (true) {
             val nodes = EngineBridge.vpnGateNodes(this)
-            val measured = nodes.count { it.measuredBps > 0 }
-            if (measured > 0) {
-                EngineBridge.note(
-                    "[vpn] 中继速度记忆：$measured 个有实测记录，排序已按实测速度优先"
-                )
-            }
             val ranked = pickOpenVPNCandidates(s, nodes)
             if (ranked.isEmpty()) {
                 e.setOpenVPNExit("", "", "")
@@ -757,13 +742,8 @@ class WarpVpnService : VpnService() {
             attempts++
             tried.add(first.id)
             EngineBridge.note(
-                "[vpn] 本次第 $attempts/$OPENVPN_MAX_TRIES 个，候选共 ${ranked.size} 个：" +
-                    "${nodeSlotLabel(nodes, first)}" +
-                    "（${first.country} ${first.ip}:${first.port}，${first.classLabel}" +
-                    (if (first.shared) "·共享" else "") + "，" +
-                    (if (first.hasMeasuredLatency) "${first.latencyMs}ms" else "未测") + "，" +
-                    "自报 ${if (first.speedBps > 0) "${first.speedBps / 1024} KB/s" else "未知"}，" +
-                    "实测 ${first.measuredText}）"
+                "[vpn] 尝试 $attempts/$OPENVPN_MAX_TRIES：${nodeSlotLabel(nodes, first)}" +
+                    "（${first.ip}:${first.port}，实测 ${first.measuredText}）"
             )
             // 只给引擎 1 个节点：一次 connect 只有 1 次 establish。
             e.setOpenVPNExit(first.id, nodeSlotLabel(nodes, first), first.cc)
@@ -1123,24 +1103,18 @@ class WarpVpnService : VpnService() {
         // 真机日志里 /32、/24、/16 全被 Vpn.jniSetAddresses 拒绝）。这里改用保留
         // 地址，再由引擎在包泵里做一对一替换（engine/warp/iprewrite.go）。
         //
-        // 但**地址不能写死**：0.2.33 用 192.0.2.111/32 也被拒（同样一句
-        // Cannot set address），说明撞的是「上一个 tun 接口残留的同一地址」，
-        // 而且 v6 地址 fd00::1 每次都一样、最容易撞。所以这里按「越来越不可能撞」
-        // 的顺序试几组，每组都换一个地址 + 可选关掉 v6：
-        //
-        //   ① 192.0.2.111 + v6      —— 正常情况，v6 也抓进来（防泄漏）
-        //   ② 192.0.2.111 不带 v6   —— v6 地址残留导致被拒
-        //   ③ 192.0.2.<随机> 不带 v6 —— v4 地址残留导致被拒
-        //   ④ 198.18.0.<随机> 不带 v6 —— 整个网段都被系统记着
-        //
-        // 成功的那个地址会回填给引擎（setOpenVPNLocalAddr），包泵按它做替换，
-        // 所以走哪一组都不影响连通性。
+        // RFC 8200 / Linux 内核要求接口 MTU >= 1280 才能配 IPv6 地址；OpenVPN 出口
+        // 默认 MTU=1160，强行 addAddress(fd00::1/128) 会 100% 触发 Vpn.jniSetAddresses
+        // 报 IllegalArgumentException: Cannot set address（真机 7/7 复现）。
+        val canV6 = tunMtu >= 1280
         val variants = buildList {
-            add(TunVariant(OPENVPN_TUN_LOCAL, true, "保留地址 + v6"))
-            if (!s.ipv6) {
-                add(TunVariant(OPENVPN_TUN_LOCAL, false, "保留地址，不带 v6"))
-                add(TunVariant("192.0.2.${20 + (Math.random() * 220).toInt()}", false, "换地址，不带 v6"))
-                add(TunVariant("198.18.0.${20 + (Math.random() * 220).toInt()}", false, "换网段，不带 v6"))
+            if (canV6) {
+                add(TunVariant(OPENVPN_TUN_LOCAL, true, "保留地址 + v6"))
+            }
+            if (!s.ipv6 || !canV6) {
+                add(TunVariant(OPENVPN_TUN_LOCAL, false, if (canV6) "保留地址，不带 v6" else "保留地址"))
+                add(TunVariant("192.0.2.${20 + (Math.random() * 220).toInt()}", false, "换地址"))
+                add(TunVariant("198.18.0.${20 + (Math.random() * 220).toInt()}", false, "换网段"))
             }
         }
         var last: Throwable? = null
@@ -1149,11 +1123,11 @@ class WarpVpnService : VpnService() {
         while (i < variants.size) {
             val v = variants[i]
             tunEstablishCount++
-            EngineBridge.note(
-                "[vpn] 第 $tunEstablishCount 次 establish（${i + 1}/${variants.size} " +
-                    "${v.label}：tun=${v.addr}/32，节点下发=$address/$prefixLen, " +
-                    "MTU=$tunMtu, 分流=${if (forceGlobalRoutes) "global(兜底)" else s.rulePolicy}）…"
-            )
+            if (i > 0 || forceGlobalRoutes) {
+                EngineBridge.note(
+                    "[vpn] establish 重试（${i + 1}/${variants.size} ${v.label}，MTU=$tunMtu）"
+                )
+            }
             try {
                 val b = Builder()
                     .setSession(getString(R.string.app_name))
@@ -1212,29 +1186,26 @@ class WarpVpnService : VpnService() {
                     EngineBridge.refresh(e)
                 }
                 EngineBridge.note(
-                    "[vpn] OpenVPN 系统 VPN 已启用（tun=${v.addr}/32 ← 节点 $address, " +
-                        "tun fd=$fd, MTU=$tunMtu${if (v.withV6) "" else "，本轮未抓 v6"}）"
+                    "[vpn] OpenVPN VPN 已启用（fd=$fd, MTU=$tunMtu）"
                 )
                 return fd
             } catch (t: Throwable) {
                 last = t
-                val cause = t.cause?.message
                 if (isTransactionTooLarge(t) && !forceGlobalRoutes) {
                     EngineBridge.note(
-                        "[vpn] establish 触发 Binder 1MB 上限（${t.message}），本轮降级为全局路由（0.0.0.0/0）重试"
+                        "[vpn] establish 触发 Binder 1MB 上限，降级为全局路由重试"
                     )
                     forceGlobalRoutes = true
                     continue
                 }
                 EngineBridge.note(
-                    "[vpn] establish 失败（${t.javaClass.simpleName}: ${t.message}" +
-                        (if (cause.isNullOrBlank()) "" else " / $cause") + "）"
+                    "[vpn] establish 失败（${i + 1}/${variants.size} ${v.label}）：${shortErr(t)}"
                 )
                 i++
             }
         }
         EngineBridge.note(
-            "[vpn] OpenVPN 建 tun 失败（已试 ${variants.size} 种地址组合）：${last?.message}"
+            "[vpn] OpenVPN 建 tun 失败（已试 ${variants.size} 组）：${last?.let { shortErr(it) } ?: "未知"}"
         )
         return -1
     }
@@ -1329,11 +1300,14 @@ class WarpVpnService : VpnService() {
         // → 198.18.0.1/30），否则 gVisor 栈不认这张网卡。
         val tunV4 = if (s.subExit) SUB_TUN_V4 else TUN_ADDR_V4
         val tunBits = if (s.subExit) 30 else 32
+        val canV6 = mtu >= 1280
         val variants = buildList {
-            add(TunVariant(tunV4, true, if (s.subExit) "订阅出口地址 + v6" else "默认地址 + v6"))
-            if (!s.ipv6) {
-                add(TunVariant(tunV4, false, "不带 v6"))
-                add(TunVariant(tunV4, false, "不带 v6，等旧接口回收后重试"))
+            if (canV6) {
+                add(TunVariant(tunV4, true, if (s.subExit) "订阅出口地址 + v6" else "默认地址 + v6"))
+            }
+            if (!s.ipv6 || !canV6) {
+                add(TunVariant(tunV4, false, if (canV6) "不带 v6" else "默认地址"))
+                add(TunVariant(tunV4, false, "等旧接口回收后重试"))
             }
         }
         var last: Throwable? = null
@@ -1363,12 +1337,6 @@ class WarpVpnService : VpnService() {
                     // 不给 ::/0 配地址就路由 v6 会把 v6 流量丢进黑洞。
                     vpnStep("addAddress($TUN_ADDR_V6)") { b.addAddress(TUN_ADDR_V6, 128) }
                     vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
-                    if (!s.ipv6) {
-                        // DNS 防泄漏连带把 v6 抓进来（fail closed）：不抓的时候，凡是走 v6
-                        // 的连接（包括 v6 解析器）都从物理网卡直连出去 —— 这本身就是泄露，
-                        // 而且 leak 测试会把它算在「DNS 泄露」名下。
-                        EngineBridge.note("[dns] IPv6 未开启，但防泄漏已把 ::/0 抓进隧道（不会走物理网卡）")
-                    }
                 }
                 vpnStep("DNS") { applyDnsGuard(b, s, emptyList()) }
                 vpnStep("分应用") { applySplit(b, s) }
@@ -1410,14 +1378,12 @@ class WarpVpnService : VpnService() {
                     continue
                 }
                 EngineBridge.note(
-                    "[vpn] establish 失败（${i + 1}/${variants.size} ${v.label}）：" +
-                        "${t.javaClass.simpleName}: ${t.message}" +
-                        if (i + 1 < variants.size) "，换下一组再试" else ""
+                    "[vpn] establish 失败（${i + 1}/${variants.size} ${v.label}）：${shortErr(t)}"
                 )
                 i++
             }
         }
-        EngineBridge.note("[vpn] establish 异常: ${last?.message}")
+        EngineBridge.note("[vpn] establish 异常: ${last?.let { shortErr(it) } ?: "未知"}")
         return -1
     }
 
@@ -1521,6 +1487,12 @@ class WarpVpnService : VpnService() {
                 }
             }
         }
+    }
+
+    private fun shortErr(t: Throwable): String {
+        val first = t.message?.lineSequence()?.firstOrNull()?.trim().orEmpty()
+        val msg = first.ifEmpty { t.cause?.message?.lineSequence()?.firstOrNull()?.trim().orEmpty() }
+        return if (msg.isEmpty()) t.javaClass.simpleName else "${t.javaClass.simpleName}: $msg"
     }
 
     /** 沿异常链检测 Binder 1MB 事务溢出（系统常包装在 IllegalStateException 里抛出）。 */
@@ -1668,23 +1640,17 @@ class WarpVpnService : VpnService() {
         if (s.dnsGuard) {
             // 主机路由：黑名单/绕过大陆这两档都不会给「公网解析器」留默认路由，
             // 不显式加的话，DNS 就从物理网卡直连出去。
-            var routed = 0
             for (addr in dns) {
                 // 只处理 IP 字面量：对主机名调 getByName 会触发一次真实解析，
                 // 而这里正在配 DNS —— 递归解析、还会把日志卡住。
                 val ip = ipLiteral(addr) ?: continue
                 val literal = ip.hostAddress ?: continue
                 val bits = if (ip.address.size == 4) 32 else 128
-                if (runCatching { b.addRoute(literal, bits) }.isSuccess) routed++
+                runCatching { b.addRoute(literal, bits) }
             }
-            EngineBridge.note(
-                "[dns] 防泄漏：下发 ${dns.joinToString(",")}（来源：$source，" +
-                    "$routed 条主机路由强制走隧道）" +
-                    if (dropped.isEmpty()) "" else "，已剔除国内解析器 ${dropped.joinToString("/")}"
-            )
-        } else {
-            EngineBridge.note("[dns] 下发 ${dns.joinToString(",")}（来源：$source，防泄漏已关闭）")
         }
+        val droppedNote = if (dropped.isEmpty()) "" else "，已剔除国内 ${dropped.joinToString("/")}"
+        EngineBridge.note("[dns] ${dns.joinToString(",")}（$source$droppedNote）")
         if (added < dns.size) {
             EngineBridge.note("[dns] 有 ${dns.size - added} 个解析器格式无效，系统将忽略它们")
         }
@@ -1875,9 +1841,6 @@ class WarpVpnService : VpnService() {
     }
 
     private fun shutdownLocked(expectedGen: Long? = null) {
-        // 正常退出的标记：下次启动时 CrashGuard.markStart 靠它区分「上次是自己
-        // 停的」还是「上次被崩溃/系统杀掉」。
-        EngineBridge.note(CrashGuard.SHUTDOWN_MARK + "（服务停止，OpenVPN establish $tunEstablishCount 次）")
         activeOpenVpnNodeId = ""
         EngineBridge.peek()?.let { engine ->
             runCatching { engine.disconnect() }
@@ -1887,6 +1850,9 @@ class WarpVpnService : VpnService() {
         // 引擎只借用 tun fd，关它是本类的责任：不关的话系统 VPN 会一直挂着。
         closeTun(resetSubExitState = true)
         stoppedCleanly = true
+        // 正常退出标记必须放在 disconnect() 之后，否则 [session] stopping -> idle 会覆盖最后一行，
+        // 导致下次启动误报「上次进程没有正常结束」。
+        EngineBridge.note(CrashGuard.SHUTDOWN_MARK)
         if (expectedGen == null || generation.get() == expectedGen) {
             updateNotification()
             stopForegroundCompat()

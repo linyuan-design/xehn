@@ -169,10 +169,10 @@ object CrashGuard {
         val last = VpnLog.lastLine(ctx)
         VpnLog.append(ctx, "[app] $tag 启动 ${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
         logLastExit(ctx)
-        if (last != null && !last.contains(SHUTDOWN_MARK)) {
+        if (last != null && !last.contains(SHUTDOWN_MARK) && !last.startsWith("[app] 上次进程没有正常结束")) {
             VpnLog.append(
                 ctx,
-                "[app] 上次进程没有正常结束（崩溃或被系统杀掉），最后一行是：$last",
+                "[app] 上次进程没有正常结束，最后一行：$last",
             )
         }
     }

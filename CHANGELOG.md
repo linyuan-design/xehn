@@ -5,6 +5,16 @@
 
 ---
 
+## 0.2.63
+
+- **修复 OpenVPN 出口每次第 1 次 establish 必报 `IllegalArgumentException: Cannot set address`**：
+  - 根因：`MTU=1160` 低于 RFC 8200 / Linux 内核要求 IPv6 的最小链路 MTU `1280`，导致 `establishOpenVpnTun()` 第 1 次尝试强行加 `fd00:1::1/128` 必然被 `Vpn.jniSetAddresses` 拒绝（真机 7/7 复现），回退到「不带 v6」的第 2 次才成功；
+  - 修复：`establishOpenVpnTun()` 与 `establishTun()` 仅在 `MTU >= 1280` 时尝试挂载 IPv6 地址，并对 `establish` 失败日志截断多行远程堆栈为单行摘要。
+- **首页日志卡片新增「清空」按钮**：在首页 `LogCard` 右上角 `复制 / 分享` 旁直接提供「清空」，无需再深入 `设置 → 诊断 → 清空日志`（两处共用同一清空方法并同步清理冻结快照）。
+- **大幅简化手机版日志并修复正常退出误报崩溃**：
+  - 将 `[app] 正常退出` 移到 `engine.disconnect()` 与 `closeTun()` 之后，防止 `CrashGuard` 误判并递归嵌套「上次进程没有正常结束」；
+  - 精简重复与底层调试噪音（重复 `系统 VPN 已启用`、`tun fd`、`socket protector`、预注册/账号就绪、`session` 常规状态流转、候选端点枚举、握手中间态、`[守护]` 暂态波动与 `Disconnect` 从 `error` 态收尾报错）。
+
 ## 0.2.62
 
 - **彻底根治「Xehn 频繁卡死 / ANR 无响应」死锁与主线程阻塞问题**：

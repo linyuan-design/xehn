@@ -302,7 +302,6 @@ func (b *warpBackend) connectOpenVPN(
 			continue
 		}
 		tried++
-		report(fmt.Sprintf("尝试 OpenVPN 节点 %s（第 %d/%d 个）", id, tried, min(len(ids), openvpnMaxTries)))
 		sess, err := warp.DialOpenVPN(ctx, warp.OpenVPNOptions{
 			Config:           cfg,
 			Label:            id,
@@ -1385,7 +1384,6 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 
 	// 1) 账号：本地缓存 → 外部喂入 → 现注册。注册要联网，在部分网络里会失败，
 	//    所以错误里必须写清「怎么办」。
-	report("准备 WARP 账号…")
 	raw, err := warp.LoadOrRegisterAccount(ctx, b.accountPath(), accountJSON)
 	if err != nil {
 		return Result{}, err
@@ -1393,7 +1391,6 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 	b.mu.Lock()
 	b.accountJSON = raw
 	b.mu.Unlock()
-	report("账号就绪")
 
 	// 2) 隧道参数。TunFD 决定数据面：有 fd 就是系统 VPN（系统负责路由，
 	//    我们只加解密），没有就是 netstack（进程内隧道，系统看不到）。
@@ -1443,9 +1440,7 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 	if openvpnOn {
 		return b.connectOpenVPN(ctx, req, report, handshake, tunFD)
 	}
-	if tunFD > 0 {
-		report(fmt.Sprintf("数据面 = 系统 VPN（tun fd %d, MTU %d）", tunFD, mtu))
-	} else {
+	if tunFD <= 0 {
 		report("数据面 = 进程内 netstack（系统 VPN 未启用）")
 	}
 

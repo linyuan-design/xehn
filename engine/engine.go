@@ -44,7 +44,7 @@ import (
 // Keep the doc comments of *bound* symbols ASCII: gomobile copies them into the
 // generated Java, and javac on a Chinese Windows defaults to GBK, which turns
 // any non-ASCII byte into "unmappable character" and fails the whole bind.
-const Version = "0.2.62"
+const Version = "0.2.63"
 
 // ErrNotWired is returned by the default backend: the UI and the state machine
 // are in place, the warpscout engine has not been moved in yet.
@@ -257,7 +257,6 @@ func (e *Engine) SetTunProvider(p TunProvider) {
 		}
 		return fd, nil
 	})
-	e.sess.logf("[engine] 已安装 OpenVPN / Psiphon 建 tun 回调")
 }
 
 // MarkOpenVPNNodeFailed records one VPN Gate node ID in the 10-minute failure
@@ -281,7 +280,6 @@ func (e *Engine) SetOpenVPNExit(idsCSV, label, country string) {
 	ids := splitCSV(idsCSV)
 	if len(ids) == 0 {
 		wb.SetOpenVPNExit(false, nil, "", "")
-		e.sess.logf("[engine] OpenVPN 出口已关闭（未选择节点）")
 		return
 	}
 	// 过滤掉缓存里已经不存在的节点：列表刷新后旧的固定节点会失效，
@@ -376,13 +374,11 @@ func (e *Engine) PrepareAccounts(proto string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	e.sess.logf("[engine] 连接前预注册账号（协议 %s）…", proto)
 	if err := wb.PrepareAccounts(ctx, proto, func(s string) { e.sess.logf("[acct] %s", s) }); err != nil {
 		e.sess.logf("[engine] 预注册失败：%v", err)
 		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 		return string(b)
 	}
-	e.sess.logf("[engine] 账号就绪")
 	return `{"ok":true}`
 }
 
@@ -688,7 +684,6 @@ func (e *Engine) SetTunFD(fd int) {
 	if wb, ok := backend.(*warpBackend); ok {
 		wb.SetTunFD(fd)
 	}
-	e.sess.logf("[engine] tun fd = %d", fd)
 }
 
 // SetVPNState tells the engine whether the Android system VPN is up. The UI
@@ -706,7 +701,6 @@ func (e *Engine) SetProtector(p Protector) {
 		return
 	}
 	warp.SetProtector(protectorFunc(func(fd int) bool { return p.Protect(fd) }))
-	e.sess.logf("[engine] socket protector 已安装")
 }
 
 // protectorFunc adapts the bound interface to the package-internal one without
@@ -920,7 +914,6 @@ func newAndroidHealthGuard(now time.Time) *androidHealthGuard {
 
 func (g *androidHealthGuard) observe(now time.Time, ok bool, ms int64, bidirActive bool) androidGuardAction {
 	if bidirActive {
-		wasBad := g.hadTrouble && g.badPoints <= 2 && g.slowStreak == 0
 		if g.badPoints >= 2 {
 			g.badPoints -= 2
 		} else {
@@ -930,9 +923,6 @@ func (g *androidHealthGuard) observe(now time.Time, ok bool, ms int64, bidirActi
 		if g.badPoints == 0 && g.hadTrouble {
 			g.hadTrouble = false
 			g.warnedDead = false
-			if wasBad {
-				return androidGuardAction{recovered: true, logLine: "隧道流量已恢复正常"}
-			}
 			return androidGuardAction{recovered: true}
 		}
 		return androidGuardAction{recovered: g.badPoints == 0}
@@ -950,9 +940,7 @@ func (g *androidHealthGuard) observe(now time.Time, ok bool, ms int64, bidirActi
 			}
 			return androidGuardAction{recoverNow: true, logLine: line}
 		}
-		return androidGuardAction{
-			logLine: fmt.Sprintf("数据面探测超时（异常分 %d/%d）", g.badPoints, androidBadLimit),
-		}
+		return androidGuardAction{}
 	}
 	if ms >= androidSlowLatencyMS {
 		g.hadTrouble = true
@@ -967,9 +955,7 @@ func (g *androidHealthGuard) observe(now time.Time, ok bool, ms int64, bidirActi
 			}
 			return androidGuardAction{recoverNow: true, logLine: line}
 		}
-		return androidGuardAction{
-			logLine: fmt.Sprintf("隧道响应偏慢（%dms，异常分 %d/%d）", ms, g.badPoints, androidBadLimit),
-		}
+		return androidGuardAction{}
 	}
 	if g.badPoints > 0 {
 		g.badPoints--
@@ -977,7 +963,7 @@ func (g *androidHealthGuard) observe(now time.Time, ok bool, ms int64, bidirActi
 	if g.badPoints == 0 && g.slowStreak == 0 && g.hadTrouble {
 		g.hadTrouble = false
 		g.warnedDead = false
-		return androidGuardAction{recovered: true, logLine: "隧道探测已恢复"}
+		return androidGuardAction{recovered: true}
 	}
 	return androidGuardAction{recovered: g.badPoints == 0}
 }
@@ -1012,12 +998,7 @@ func (g *androidHealthGuard) observeSpeed(now time.Time, bps int64, err error) a
 				logLine:    fmt.Sprintf("隧道半死卡顿（实测 ≈ %d KB/s < %d KB/s），正在自动切换可用节点…", bps/1024, androidMinUsableBps/1024),
 			}
 		}
-		if err != nil {
-			return androidGuardAction{logLine: "隧道吞吐复核超时 (1/2)，即将复核…"}
-		}
-		return androidGuardAction{
-			logLine: fmt.Sprintf("隧道速率过低 (1/2)：实测 ≈ %d KB/s，即将复核…", bps/1024),
-		}
+		return androidGuardAction{}
 	}
 	wasSlow := g.slowStreak > 0
 	g.slowStreak = 0
@@ -1130,7 +1111,6 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 
 	go func() {
 		defer cancel()
-		e.sess.logf("[engine] Connect proto=%s endpoint=%s psiphon=%v", req.Proto, req.Endpoint, req.Psiphon)
 		res, err := backend.Connect(ctx, req, func(msg string) { e.sess.logf("[tunnel] %s", msg) })
 		cancelled := ctx.Err() != nil
 
@@ -1197,8 +1177,10 @@ func (e *Engine) Disconnect() error {
 	e.mu.Unlock()
 
 	if err := e.sess.transition(StateStopping, func(s *Snapshot) { s.Message = "断开中…" }); err != nil {
-		// Already stopping or in error: still make sure the resources go.
-		e.sess.logf("[engine] Disconnect: %v", err)
+		// Error state teardown legitimately moves straight to idle below without logging a scary error.
+		if snap.State != StateError {
+			e.sess.logf("[engine] Disconnect: %v", err)
+		}
 	}
 	if cancel != nil {
 		cancel()
